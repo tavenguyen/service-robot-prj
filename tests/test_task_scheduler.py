@@ -1,0 +1,408 @@
+"""Tests for multi-robot task scheduler, kitchen coordination, and edge cases."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from core.map_io import load_map
+from core.menu_io import load_menu
+from core.models import (
+    MAX_SERVICE_DISTANCE,
+    PARKING_SLOT_SPACING,
+    ROBOT_TRAY_CAPACITY,
+    SIM_DT,
+    WAYPOINT_BLOCKED_RADIUS,
+    DishStatus,
+    MenuItem,
+    Person,
+    PersonState,
+    PlannerType,
+    Point2D,
+    RobotState,
+)
+from core.omni_robot import ManualKeyInput
+from core.task_scheduler import (
+    PARKING_ARRIVAL_RADIUS,
+    WAYPOINT_ARRIVAL_RADIUS,
+    TaskScheduler,
+    order_tables_nearest_neighbor,
+)
+
+
+def _fast_dish(item_id: str = "fast", prep_time: float = 0.5) -> MenuItem:
+    return MenuItem(id=item_id, name=f"Dish {item_id}", category="Test", prep_time=prep_time)
+
+
+def _make_scheduler(*, seed: int = 42, lidar_noise: bool = False) -> TaskScheduler:
+    rmap = load_map("config/default_map.json")
+    menu = load_menu("config/menu.json")
+    return TaskScheduler(
+        rmap,
+        menu,
+        lidar_noise=lidar_noise,
+        rng=np.random.default_rng(seed),
+    )
+
+
+def _run_until(scheduler: TaskScheduler, predicate, *, max_seconds: float = 120.0) -> float:
+    steps = int(math.ceil(max_seconds / SIM_DT))
+    for _ in range(steps):
+        if predicate():
+            return scheduler.sim_time
+        scheduler.step(SIM_DT)
+    raise AssertionError(f"Condition not met within {max_seconds}s (sim_time={scheduler.sim_time:.2f}s)")
+
+
+def test_kitchen_two_zone_nmax_and_waiting_pickup_slot_promotion() -> None:
+    sched = _make_scheduler()
+    assert sched.n_max >= 3
+    assert len(sched.parking_slots) == sched.n_max
+
+    # Verify parking slot spacing >= 0.65m and all slots are in free grid space.
+    for i, s1 in enumerate(sched.parking_slots):
+        assert sched.global_grid.is_world_point_free(s1.x, s1.y)
+        for s2 in sched.parking_slots[i + 1 :]:
+            assert s1.distance_to(s2) >= PARKING_SLOT_SPACING - 1e-6
+
+    robots = []
+    while sched.can_add_robot:
+        r = sched.add_robot()
+        assert r is not None
+        robots.append(r)
+
+    assert len(robots) == sched.n_max
+    assert not sched.can_add_robot
+    assert sched.add_robot() is None
+    assert len(sched.reserved_slots) == sched.n_max
+    assert len(set(sched.reserved_slots.keys())) == sched.n_max
+    assert len(set(sched.reserved_slots.values())) == sched.n_max
+
+    # Trim down to 3 robots to test 3 robots returning to 2 pickup waypoints.
+    for r in robots[3:]:
+        assert sched.remove_robot(r.id)
+    assert len(sched.robots) == 3
+
+    # Put all 3 robots into RETURNING_TO_PICKUP simultaneously.
+    for r in sched.robots:
+        sched._release_parking_slot(r.id)
+        r.assigned_parking_slot = None
+        r.state = RobotState.RETURNING_TO_PICKUP
+
+    sched.step(SIM_DT)
+
+    at_counter = [r for r in sched.robots if r.state == RobotState.AT_PICKUP_COUNTER]
+    waiting = [r for r in sched.robots if r.state == RobotState.WAITING_PICKUP_SLOT]
+    assert len(at_counter) == 2
+    assert len(waiting) == 1
+    assert len(sched.reserved_waypoints) == 2
+    assert waiting[0].assigned_parking_slot is not None
+    assert waiting[0].id in sched.reserved_slots.values()
+
+    # When one counter robot finishes at pickup (empty tray/orders -> IDLE_IN_PARKING),
+    # waiting robot is promoted to AT_PICKUP_COUNTER and releases its parking slot.
+    wp_id = at_counter[0].assigned_pickup_id
+    assert wp_id is not None
+    wp = next(w for w in sched.rmap.kitchen.pickup_waypoints if w.id == wp_id)
+    at_counter[0].x = wp.x
+    at_counter[0].y = wp.y
+    sched.step(SIM_DT)
+    assert at_counter[0].state == RobotState.IDLE_IN_PARKING
+
+    sched.step(SIM_DT)
+    assert waiting[0].state == RobotState.AT_PICKUP_COUNTER
+    assert waiting[0].assigned_pickup_id == wp_id
+    assert waiting[0].id not in sched.reserved_slots.values()
+
+
+def test_order_tables_nearest_neighbor_and_fifo_3_loading() -> None:
+    sched = _make_scheduler()
+    tables_by_id = {t.id: t for t in sched.rmap.tables}
+
+    # Deduplication, unknown ID filtering, and greedy nearest-neighbor ordering.
+    start = Point2D(4.8, 12.2)
+    ordered = order_tables_nearest_neighbor(start, [8, 1, 999, 5, 1, 2], tables_by_id)
+    assert len(ordered) == 4
+    assert set(ordered) == {1, 2, 5, 8}
+    assert ordered[0] == 1  # Table 1 is closest to (4.8, 12.2)
+    # From Table 1 (6.4, 10.5), Table 2 (9.6, 10.5) is closer than Table 5 (6.4, 5.5).
+    assert ordered[1] == 2
+
+    # Test FIFO-3 loading at pickup counter.
+    r = sched.add_robot()
+    assert r is not None
+    orders = sched.place_order(
+        1,
+        [_fast_dish(f"d{i}", 0.1) for i in range(5)],
+        spawn_customer_if_empty=False,
+    )
+    for o in orders:
+        o.status = DishStatus.READY_FOR_DELIVERY
+        sched.ready_queue.append(o.id)
+
+    wp = sched.rmap.kitchen.pickup_waypoints[0]
+    sched._release_parking_slot(r.id)
+    r.assigned_parking_slot = None
+    sched.reserved_waypoints[wp.id] = r.id
+    r.assigned_pickup_id = wp.id
+    r.state = RobotState.AT_PICKUP_COUNTER
+    r.x = wp.x
+    r.y = wp.y
+
+    sched.step(SIM_DT)
+
+    assert r.state == RobotState.DELIVERING_FOOD
+    assert len(r.tray) == ROBOT_TRAY_CAPACITY
+    assert [o.id for o in r.tray] == [orders[0].id, orders[1].id, orders[2].id]
+    assert all(o.status == DishStatus.IN_TRANSIT and o.assigned_robot_id == r.id for o in r.tray)
+    assert list(sched.ready_queue) == [orders[3].id, orders[4].id]
+
+
+def test_full_end_to_end_multi_robot_delivery_on_default_map() -> None:
+    sched = _make_scheduler(seed=7)
+    for _ in range(3):
+        assert sched.add_robot(PlannerType.ASTAR) is not None
+
+    # Table 1 orders 4 dishes (>3 tray capacity), Table 5 orders 2 dishes.
+    t1_orders = sched.place_order(
+        1,
+        [_fast_dish(f"t1_{i}", 0.5) for i in range(4)],
+        spawn_customer_if_empty=False,
+    )
+    t5_orders = sched.place_order(
+        5,
+        [_fast_dish(f"t5_{i}", 0.5) for i in range(2)],
+        spawn_customer_if_empty=False,
+    )
+    all_orders = [*t1_orders, *t5_orders]
+
+    _run_until(
+        sched,
+        lambda: (
+            all(o.status == DishStatus.DELIVERED for o in all_orders)
+            and all(
+                r.state == RobotState.IDLE_IN_PARKING
+                and r.assigned_parking_slot is not None
+                and r.position.distance_to(r.assigned_parking_slot) <= PARKING_ARRIVAL_RADIUS
+                for r in sched.robots
+            )
+        ),
+        max_seconds=90.0,
+    )
+
+    assert len(sched.active_orders()) == 0
+    assert len(sched.ready_queue) == 0
+    assert len(sched.collected_orders) == 0
+    assert len(sched.table_order_robot) == 0
+    assert len(sched.reserved_waypoints) == 0
+    assert len(sched.reserved_slots) == 3
+    assert all(len(r.tray) == 0 for r in sched.robots)
+
+
+def test_edge_case_1_order_accumulation_while_pending_and_taking_order() -> None:
+    sched = _make_scheduler()
+    r = sched.add_robot()
+    assert r is not None
+
+    d1 = sched.place_order(1, [_fast_dish("d1", 1.0)], spawn_customer_if_empty=False)
+    sched.step(SIM_DT)
+    assert r.state == RobotState.MOVING_TO_TABLE_ORDER
+
+    # Add dish while robot is en route (PENDING_PICKUP).
+    d2 = sched.place_order(1, [_fast_dish("d2", 1.0)], spawn_customer_if_empty=False)
+
+    # Wait until robot reaches Table 1 and enters TAKING_ORDER.
+    _run_until(sched, lambda: r.state == RobotState.TAKING_ORDER, max_seconds=20.0)
+
+    # Add dish while robot is in TAKING_ORDER.
+    d3 = sched.place_order(1, [_fast_dish("d3", 1.0)], spawn_customer_if_empty=False)
+
+    # Wait until TAKING_ORDER finishes.
+    _run_until(sched, lambda: r.state != RobotState.TAKING_ORDER, max_seconds=5.0)
+
+    collected_ids = {o.id for o in sched.collected_orders.get(r.id, [])}
+    assert collected_ids == {d1[0].id, d2[0].id, d3[0].id}
+    assert all(o.status == DishStatus.ORDER_COLLECTED for o in [*d1, *d2, *d3])
+
+
+def test_edge_case_2_table_ordering_five_dishes_exceeds_tray_capacity() -> None:
+    sched = _make_scheduler(seed=11)
+    for _ in range(2):
+        sched.add_robot()
+
+    five_orders = sched.place_order(
+        2,
+        [_fast_dish(f"m{i}", 0.5) for i in range(5)],
+        spawn_customer_if_empty=False,
+    )
+
+    _run_until(
+        sched,
+        lambda: all(o.status == DishStatus.DELIVERED for o in five_orders),
+        max_seconds=90.0,
+    )
+    assert all(len(r.tray) == 0 for r in sched.robots)
+
+
+def test_edge_case_3_person_blocking_service_waypoint_triggers_fallback_service() -> None:
+    sched = _make_scheduler()
+    r = sched.add_robot()
+    assert r is not None
+
+    table = next(t for t in sched.rmap.tables if t.id == 1)
+    wp = table.service_waypoint
+    # Place a stationary non-roaming person directly on the service_waypoint center.
+    blocker = Person(
+        id="BLOCKER",
+        x=wp.x,
+        y=wp.y,
+        state=PersonState.ENTERING,
+        is_roaming=False,
+        speed=0.0,
+        path=[wp],
+    )
+    sched.roaming_people.append(blocker)
+    # Keep blocker stationary by overriding speed/is_roaming=False while still dynamic obstacle.
+    assert blocker.is_dynamic_obstacle
+
+    sched.place_order(1, [_fast_dish("blocked_dish", 1.0)], spawn_customer_if_empty=False)
+
+    # Wait until robot gets within WAYPOINT_BLOCKED_RADIUS and triggers TAKING_ORDER via timeout.
+    _run_until(sched, lambda: r.state == RobotState.TAKING_ORDER, max_seconds=25.0)
+    assert r.position.distance_to(wp) <= WAYPOINT_BLOCKED_RADIUS + 0.05
+    assert math.hypot(r.x - table.x, r.y - table.y) <= MAX_SERVICE_DISTANCE
+
+
+def test_edge_case_4_remove_robot_requeues_phase_1_and_phase_2() -> None:
+    sched = _make_scheduler()
+    r1 = sched.add_robot()
+    r2 = sched.add_robot()
+    assert r1 is not None and r2 is not None
+
+    # Phase 1: r1 has ORDER_COLLECTED dishes and table_order_robot mapping.
+    p1_orders = sched.place_order(1, [_fast_dish("p1", 1.0)], spawn_customer_if_empty=False)
+    p1_orders[0].status = DishStatus.ORDER_COLLECTED
+    p1_orders[0].assigned_robot_id = r1.id
+    sched.collected_orders[r1.id] = [p1_orders[0]]
+    sched.table_order_robot[1] = r1.id
+    sched.reserved_waypoints["P1"] = r1.id
+
+    assert sched.remove_robot(r1.id)
+    assert p1_orders[0].status == DishStatus.PENDING_PICKUP
+    assert p1_orders[0].assigned_robot_id is None
+    assert 1 not in sched.table_order_robot
+    assert "P1" not in sched.reserved_waypoints
+    assert r1.id not in sched.collected_orders
+
+    # Phase 2: r2 has IN_TRANSIT dishes on tray.
+    p2_orders = sched.place_order(2, [_fast_dish("p2", 1.0)], spawn_customer_if_empty=False)
+    p2_orders[0].status = DishStatus.IN_TRANSIT
+    p2_orders[0].assigned_robot_id = r2.id
+    r2.tray.append(p2_orders[0])
+    r2.state = RobotState.DELIVERING_FOOD
+
+    assert sched.remove_robot(r2.id)
+    assert p2_orders[0].status == DishStatus.READY_FOR_DELIVERY
+    assert p2_orders[0].assigned_robot_id is None
+    assert p2_orders[0].id in sched.ready_queue
+
+
+def test_edge_case_5_manual_override_and_midflight_planner_switch() -> None:
+    sched = _make_scheduler()
+    r = sched.add_robot(PlannerType.ASTAR)
+    assert r is not None
+
+    orders = sched.place_order(3, [_fast_dish("d3", 1.0)], spawn_customer_if_empty=False)
+    sched.step(SIM_DT)
+    assert r.state == RobotState.MOVING_TO_TABLE_ORDER
+    assert len(r.global_path) > 0
+
+    # Switch planner mid-flight A* -> Dijkstra.
+    plan_res = sched.set_robot_planner(r.id, PlannerType.DIJKSTRA)
+    assert plan_res is not None
+    assert plan_res.success
+    assert r.planner_type == PlannerType.DIJKSTRA
+    assert plan_res.algorithm == PlannerType.DIJKSTRA
+
+    # Enter Manual mode: freezes prev_state, tray, timers; manual inputs move robot.
+    r.tray.append(orders[0])
+    r.service_timer = 1.25
+    sched.set_robot_manual_mode(r.id, True)
+    assert r.state == RobotState.MANUAL_OVERRIDE
+    assert r.prev_state == RobotState.MOVING_TO_TABLE_ORDER
+
+    x_before = r.x
+    for _ in range(5):
+        sched.step(SIM_DT, manual_inputs={r.id: ManualKeyInput(w=True)})
+    assert r.x > x_before
+    assert r.service_timer == pytest.approx(1.25)
+    assert len(r.tray) == 1
+
+    # Move robot inside an inflated obstacle zone near a wall and exit Manual -> Auto.
+    r.x = 0.45
+    r.y = 5.0
+    assert not sched.global_grid.is_world_point_free(r.x, r.y)
+    sched.set_robot_manual_mode(r.id, False)
+    assert r.state == RobotState.MOVING_TO_TABLE_ORDER
+    assert r.prev_state is None
+    assert len(r.global_path) > 0
+
+
+def test_customer_flow_lifecycle_hybrid_trigger_pause_and_reset() -> None:
+    sched = _make_scheduler(seed=21)
+    r = sched.add_robot()
+    assert r is not None
+
+    # Hybrid trigger: placing order on empty table spawns customer group.
+    orders = sched.place_order(1, [_fast_dish("soup", 0.5)], spawn_customer_if_empty=True)
+    assert sched.customer_flow.is_table_occupied(1)
+    group = next(iter(sched.customer_flow.groups.values()))
+    group.eating_time = 1.0
+    group.remaining_eating_time = 1.0
+
+    # Pause freezes sim_time, timers, and positions.
+    sched.pause()
+    t_paused = sched.sim_time
+    rx_paused = r.x
+    sched.step(SIM_DT)
+    assert sched.sim_time == t_paused
+    assert r.x == rx_paused
+    sched.resume()
+
+    # Wait until all dishes are DELIVERED -> group enters EATING only after 100% DELIVERED.
+    _run_until(
+        sched,
+        lambda: all(o.status == DishStatus.DELIVERED for o in orders),
+        max_seconds=40.0,
+    )
+    _run_until(
+        sched,
+        lambda: all(m.state == PersonState.EATING for m in group.members) and not group.pending_spawns,
+        max_seconds=30.0,
+    )
+
+    # Wait until group finishes eating, exits, and frees table 1.
+    _run_until(sched, lambda: not sched.customer_flow.is_table_occupied(1), max_seconds=40.0)
+    assert all(m.state == PersonState.EXITED for m in group.members)
+
+    # Test reset() cleans everything up.
+    sched.set_roaming_people_count(3)
+    sched.place_order(2, [_fast_dish("tea", 1.0)], spawn_customer_if_empty=True)
+    sched.step(SIM_DT)
+    sched.reset()
+
+    assert sched.sim_time == 0.0
+    assert len(sched.orders) == 0
+    assert len(sched.ready_queue) == 0
+    assert len(sched.collected_orders) == 0
+    assert len(sched.table_order_robot) == 0
+    assert len(sched.roaming_people) == 0
+    assert len(sched.customer_flow.active_people()) == 0
+    assert len(sched.reserved_waypoints) == 0
+    assert len(sched.reserved_slots) == 1
+    assert r.state == RobotState.IDLE_IN_PARKING
+    assert r.total_distance == 0.0
+    assert r.assigned_parking_slot is not None
+    assert r.position.distance_to(r.assigned_parking_slot) <= WAYPOINT_ARRIVAL_RADIUS

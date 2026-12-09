@@ -1,0 +1,875 @@
+"""Multi-robot task scheduler, kitchen coordination, and simulation loop."""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+
+import numpy as np
+
+from core.customer_flow import CustomerFlowManager
+from core.dwa_planner import DWAConfig, OmniDWAPlanner
+from core.global_planners import PlanResult, plan_path
+from core.lidar import Lidar2D
+from core.map_io import compute_parking_slots
+from core.menu_io import load_menu
+from core.models import (
+    DWA_CLEARANCE_MIN,
+    MAX_SERVICE_DISTANCE,
+    PARKING_SLOT_SPACING,
+    ROBOT_TRAY_CAPACITY,
+    SAFETY_BRAKE_DISTANCE,
+    SERVICE_COUNTDOWN_SECONDS,
+    SIM_DT,
+    WAYPOINT_BLOCKED_RADIUS,
+    WAYPOINT_BLOCKED_TIMEOUT,
+    DishOrder,
+    DishStatus,
+    MenuItem,
+    Person,
+    PickupWaypoint,
+    PlannerType,
+    Point2D,
+    RestaurantMap,
+    RobotState,
+    Table,
+    _require_non_negative_finite,
+    _require_positive_finite,
+)
+from core.occupancy_grid import GlobalOccupancyGrid
+from core.omni_robot import ManualKeyInput, OmniRobot
+from core.people_sim import spawn_roaming_people, step_all_people
+
+WAYPOINT_ARRIVAL_RADIUS: float = 0.25
+PARKING_ARRIVAL_RADIUS: float = 0.20
+DEFAULT_MENU_PATH: Path = Path("config/menu.json")
+
+
+def _resolve_planner_type(planner_type: PlannerType | str) -> PlannerType:
+    if isinstance(planner_type, PlannerType):
+        return planner_type
+    if isinstance(planner_type, str):
+        try:
+            return PlannerType(planner_type)
+        except ValueError as exc:
+            raise ValueError(f"Unknown planner type: {planner_type!r}") from exc
+    raise ValueError(f"Unknown planner type: {planner_type!r}")
+
+
+def order_tables_nearest_neighbor(
+    start: Point2D,
+    table_ids: Iterable[int],
+    tables_by_id: Mapping[int, Table],
+) -> list[int]:
+    """Order unique valid table IDs greedily by nearest Euclidean service_waypoint."""
+    remaining: list[int] = []
+    seen: set[int] = set()
+    for tid in table_ids:
+        if tid in seen or tid not in tables_by_id:
+            continue
+        seen.add(tid)
+        remaining.append(tid)
+
+    ordered: list[int] = []
+    current = start
+    while remaining:
+        next_tid = min(
+            remaining,
+            key=lambda tid: (current.distance_to(tables_by_id[tid].service_waypoint), tid),
+        )
+        ordered.append(next_tid)
+        remaining.remove(next_tid)
+        current = tables_by_id[next_tid].service_waypoint
+    return ordered
+
+
+class TaskScheduler:
+    """Centralized multi-robot task scheduler, kitchen coordinator, and sim stepper."""
+
+    def __init__(
+        self,
+        rmap: RestaurantMap,
+        menu_items: Sequence[MenuItem] | None = None,
+        *,
+        global_grid: GlobalOccupancyGrid | None = None,
+        lidar: Lidar2D | None = None,
+        dwa_planner: OmniDWAPlanner | None = None,
+        lidar_noise: bool = True,
+        rng: np.random.Generator | None = None,
+    ) -> None:
+        self.rmap: RestaurantMap = rmap
+        self.rng: np.random.Generator = rng if rng is not None else np.random.default_rng()
+        self.global_grid: GlobalOccupancyGrid = (
+            global_grid if global_grid is not None else GlobalOccupancyGrid(rmap)
+        )
+        self.lidar: Lidar2D = lidar if lidar is not None else Lidar2D(rmap, rng=self.rng)
+        self.dwa_planner: OmniDWAPlanner = (
+            dwa_planner
+            if dwa_planner is not None
+            else OmniDWAPlanner(
+                DWAConfig(min_clearance=max(DWA_CLEARANCE_MIN, SAFETY_BRAKE_DISTANCE + 0.03))
+            )
+        )
+        self.lidar_noise: bool = bool(lidar_noise)
+
+        if menu_items is None:
+            self.menu_items: list[MenuItem] = (
+                load_menu(DEFAULT_MENU_PATH) if DEFAULT_MENU_PATH.exists() else []
+            )
+        else:
+            self.menu_items = list(menu_items)
+
+        self._tables_by_id: dict[int, Table] = {table.id: table for table in rmap.tables}
+        self._pickups_by_id: dict[str, PickupWaypoint] = {
+            wp.id: wp for wp in rmap.kitchen.pickup_waypoints
+        }
+
+        raw_slots = compute_parking_slots(
+            rmap.kitchen.parking_zone,
+            PARKING_SLOT_SPACING,
+            rmap.kitchen.pickup_waypoints,
+        )
+        self.parking_slots: list[Point2D] = [
+            slot for slot in raw_slots if self.global_grid.is_world_point_free(slot.x, slot.y)
+        ]
+
+        self.robots: list[OmniRobot] = []
+        self.reserved_slots: dict[int, str] = {}
+        self.reserved_waypoints: dict[str, str] = {}
+        self.orders: list[DishOrder] = []
+        self.ready_queue: deque[int] = deque()
+        self.collected_orders: dict[str, list[DishOrder]] = {}
+        self.table_order_robot: dict[int, str] = {}
+        self.table_session_orders: dict[int, list[int]] = {}
+        self.customer_flow: CustomerFlowManager = CustomerFlowManager(
+            rmap,
+            self.global_grid,
+            rng=self.rng,
+        )
+        self.roaming_people: list[Person] = []
+
+        self.sim_time: float = 0.0
+        self.is_paused: bool = False
+        self.auto_customer_flow: bool = False
+        self.auto_random_order: bool = False
+        self.auto_order_interval: float = 8.0
+        self._auto_order_timer: float = 0.0
+
+        self._next_robot_num: int = 1
+        self._next_order_id: int = 1
+        self._orders_by_id: dict[int, DishOrder] = {}
+
+    @property
+    def n_max(self) -> int:
+        """Maximum number of robots supported by usable parking slots."""
+        return len(self.parking_slots)
+
+    @property
+    def can_add_robot(self) -> bool:
+        """Return True if another robot can be added within the parking capacity."""
+        return len(self.robots) < self.n_max
+
+    def get_robot(self, robot_id: str) -> OmniRobot | None:
+        """Return the robot with matching id, or None if not found."""
+        for robot in self.robots:
+            if robot.id == robot_id:
+                return robot
+        return None
+
+    def _allocate_parking_slot(self, robot_id: str) -> Point2D | None:
+        for idx, holder in self.reserved_slots.items():
+            if holder == robot_id:
+                return self.parking_slots[idx]
+        for idx, slot in enumerate(self.parking_slots):
+            if idx not in self.reserved_slots:
+                self.reserved_slots[idx] = robot_id
+                return slot
+        return None
+
+    def _release_parking_slot(self, robot_id: str) -> None:
+        for idx in [k for k, holder in self.reserved_slots.items() if holder == robot_id]:
+            del self.reserved_slots[idx]
+
+    def _release_pickup_waypoint(self, robot_id: str) -> None:
+        for wp_id in [k for k, holder in self.reserved_waypoints.items() if holder == robot_id]:
+            del self.reserved_waypoints[wp_id]
+
+    def add_robot(self, planner_type: PlannerType | str = PlannerType.ASTAR) -> OmniRobot | None:
+        """Spawn a new OmniRobot in the nearest free parking slot, or return None at n_max."""
+        resolved = _resolve_planner_type(planner_type)
+        if not self.can_add_robot:
+            return None
+
+        robot_id = f"R{self._next_robot_num}"
+        self._next_robot_num += 1
+        slot = self._allocate_parking_slot(robot_id)
+        if slot is None:
+            return None
+
+        robot = OmniRobot(
+            id=robot_id,
+            x=slot.x,
+            y=slot.y,
+            theta=0.0,
+            state=RobotState.IDLE_IN_PARKING,
+            planner_type=resolved,
+            assigned_parking_slot=slot,
+        )
+        self.robots.append(robot)
+        return robot
+
+    def remove_robot(self, robot_id: str) -> bool:
+        """Remove a robot, releasing reservations and re-queueing any in-progress orders."""
+        robot = self.get_robot(robot_id)
+        if robot is None:
+            return False
+
+        self._release_parking_slot(robot_id)
+        self._release_pickup_waypoint(robot_id)
+
+        for order in self.collected_orders.pop(robot_id, []):
+            order.status = DishStatus.PENDING_PICKUP
+            order.assigned_robot_id = None
+
+        for tid in [t for t, rid in self.table_order_robot.items() if rid == robot_id]:
+            del self.table_order_robot[tid]
+
+        for order in robot.tray:
+            order.status = DishStatus.READY_FOR_DELIVERY
+            order.assigned_robot_id = None
+            if order.id not in self.ready_queue:
+                self.ready_queue.append(order.id)
+        robot.tray.clear()
+
+        self.robots.remove(robot)
+        return True
+
+    def _plan_robot_to(self, robot: OmniRobot, target: Point2D) -> PlanResult:
+        result = plan_path(
+            self.global_grid,
+            robot.position,
+            target,
+            robot.planner_type,
+            snap_goal_to_free=True,
+        )
+        robot.global_path = list(result.path)
+        robot.last_plan_time_ms = result.plan_time_ms
+        robot.last_visited_nodes = result.visited_nodes
+        return result
+
+    def _replan_for_current_state(self, robot: OmniRobot) -> PlanResult | None:
+        if robot.state in (RobotState.MOVING_TO_TABLE_ORDER, RobotState.DELIVERING_FOOD):
+            if robot.target_table_id is not None:
+                table = self._tables_by_id.get(robot.target_table_id)
+                if table is not None:
+                    return self._plan_robot_to(robot, table.service_waypoint)
+            return None
+
+        if robot.state == RobotState.AT_PICKUP_COUNTER:
+            if robot.assigned_pickup_id is not None:
+                wp = self._pickups_by_id.get(robot.assigned_pickup_id)
+                if wp is not None:
+                    return self._plan_robot_to(robot, Point2D(wp.x, wp.y))
+            return None
+
+        if robot.state == RobotState.RETURNING_TO_PICKUP:
+            self._acquire_pickup_or_wait(robot)
+            if robot.state == RobotState.AT_PICKUP_COUNTER and robot.assigned_pickup_id is not None:
+                wp = self._pickups_by_id[robot.assigned_pickup_id]
+                return self._plan_robot_to(robot, Point2D(wp.x, wp.y))
+            if (
+                robot.state == RobotState.WAITING_PICKUP_SLOT
+                and robot.assigned_parking_slot is not None
+                and robot.position.distance_to(robot.assigned_parking_slot) > PARKING_ARRIVAL_RADIUS
+            ):
+                return self._plan_robot_to(robot, robot.assigned_parking_slot)
+            return None
+
+        if robot.state in (RobotState.IDLE_IN_PARKING, RobotState.WAITING_PICKUP_SLOT):
+            if (
+                robot.assigned_parking_slot is not None
+                and robot.position.distance_to(robot.assigned_parking_slot) > PARKING_ARRIVAL_RADIUS
+            ):
+                return self._plan_robot_to(robot, robot.assigned_parking_slot)
+            robot.global_path.clear()
+            return None
+
+        return None
+
+    def set_robot_manual_mode(self, robot_id: str, manual: bool) -> None:
+        """Toggle MANUAL_OVERRIDE for a robot; replan immediately when returning to Auto."""
+        robot = self.get_robot(robot_id)
+        if robot is None:
+            return
+        if manual:
+            robot.enter_manual_mode()
+        else:
+            robot.exit_manual_mode()
+            self._replan_for_current_state(robot)
+
+    def set_robot_planner(
+        self,
+        robot_id: str,
+        planner_type: PlannerType | str,
+    ) -> PlanResult | None:
+        """Update a robot's global planner and replan immediately if in a moving state."""
+        resolved = _resolve_planner_type(planner_type)
+        robot = self.get_robot(robot_id)
+        if robot is None:
+            return None
+        robot.planner_type = resolved
+        return self._replan_for_current_state(robot)
+
+    def place_order(
+        self,
+        table_id: int,
+        menu_items: Sequence[MenuItem],
+        *,
+        spawn_customer_if_empty: bool = True,
+    ) -> list[DishOrder]:
+        """Create DishOrders in PENDING_PICKUP for table_id and trigger customer spawn if empty."""
+        if table_id not in self._tables_by_id:
+            raise ValueError(f"Unknown table_id: {table_id!r}")
+        if not menu_items:
+            return []
+
+        created: list[DishOrder] = []
+        session_list = self.table_session_orders.setdefault(table_id, [])
+        for item in menu_items:
+            order = DishOrder.from_menu_item(self._next_order_id, table_id, item)
+            self._next_order_id += 1
+            self.orders.append(order)
+            self._orders_by_id[order.id] = order
+            session_list.append(order.id)
+            created.append(order)
+
+        if (
+            spawn_customer_if_empty
+            and self.rmap.entrances
+            and not self.customer_flow.is_table_occupied(table_id)
+        ):
+            self.customer_flow.spawn_group_for_table(table_id, auto_order_on_seated=False)
+
+        return created
+
+    def place_random_order(
+        self,
+        table_id: int,
+        *,
+        min_dishes: int = 1,
+        max_dishes: int = 4,
+        spawn_customer_if_empty: bool = True,
+    ) -> list[DishOrder]:
+        """Place between min_dishes and max_dishes random menu items for table_id."""
+        if isinstance(min_dishes, bool) or not isinstance(min_dishes, int) or min_dishes < 1:
+            raise ValueError(f"min_dishes must be an integer >= 1, got {min_dishes!r}")
+        if (
+            isinstance(max_dishes, bool)
+            or not isinstance(max_dishes, int)
+            or max_dishes < min_dishes
+        ):
+            raise ValueError(
+                f"max_dishes must be an integer >= min_dishes ({min_dishes}), got {max_dishes!r}"
+            )
+        if not self.menu_items:
+            return []
+
+        count = int(self.rng.integers(min_dishes, max_dishes + 1))
+        indices = self.rng.integers(0, len(self.menu_items), size=count)
+        chosen = [self.menu_items[int(idx)] for idx in indices]
+        return self.place_order(
+            table_id,
+            chosen,
+            spawn_customer_if_empty=spawn_customer_if_empty,
+        )
+
+    def set_roaming_people_count(self, count: int) -> None:
+        """Adjust the number of roaming random-walk people to count."""
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError(f"count must be a non-negative integer, got {count!r}")
+        current = len(self.roaming_people)
+        if count == current:
+            return
+        if count < current:
+            self.roaming_people = self.roaming_people[:count]
+            return
+        needed = count - current
+        spawned = spawn_roaming_people(
+            needed,
+            self.rmap,
+            self.global_grid,
+            existing_people=self.all_people(),
+            robots=self.robots,
+            rng=self.rng,
+        )
+        self.roaming_people.extend(spawned)
+
+    def active_orders(self) -> list[DishOrder]:
+        """Return all orders that have not yet reached DELIVERED."""
+        return [order for order in self.orders if order.status != DishStatus.DELIVERED]
+
+    def all_people(self) -> list[Person]:
+        """Return all active customer and roaming Person agents."""
+        return [*self.customer_flow.active_people(), *self.roaming_people]
+
+    def pause(self) -> None:
+        """Pause simulation stepping."""
+        self.is_paused = True
+
+    def resume(self) -> None:
+        """Resume simulation stepping."""
+        self.is_paused = False
+
+    def reset(self) -> None:
+        """Reset orders, people, timers, and return all robots to parking slots."""
+        self.orders.clear()
+        self._orders_by_id.clear()
+        self.ready_queue.clear()
+        self.collected_orders.clear()
+        self.table_order_robot.clear()
+        self.table_session_orders.clear()
+        self._next_order_id = 1
+
+        self.customer_flow.reset()
+        self.roaming_people.clear()
+
+        self.sim_time = 0.0
+        self._auto_order_timer = 0.0
+
+        self.reserved_slots.clear()
+        self.reserved_waypoints.clear()
+
+        for robot in self.robots:
+            slot = self._allocate_parking_slot(robot.id)
+            if slot is not None:
+                robot.x = slot.x
+                robot.y = slot.y
+            robot.theta = 0.0
+            robot.vx = 0.0
+            robot.vy = 0.0
+            robot.omega = 0.0
+            robot.state = RobotState.IDLE_IN_PARKING
+            robot.prev_state = None
+            robot.global_path.clear()
+            robot.dwa_trajectories.clear()
+            robot.last_scan = None
+            robot.last_safety_brake = None
+            robot.last_plan_time_ms = 0.0
+            robot.last_visited_nodes = 0
+            robot.total_distance = 0.0
+            robot.tray.clear()
+            robot.target_table_id = None
+            robot.assigned_parking_slot = slot
+            robot.assigned_pickup_id = None
+            robot.service_timer = 0.0
+            robot.waypoint_blocked_timer = 0.0
+            robot.local_grid.center_x = robot.x
+            robot.local_grid.center_y = robot.y
+            robot.local_grid.clear()
+
+    def _is_table_ready_to_eat(self, table_id: int) -> bool:
+        order_ids = self.table_session_orders.get(table_id)
+        if not order_ids:
+            return False
+        for oid in order_ids:
+            order = self._orders_by_id.get(oid)
+            if order is None or order.status != DishStatus.DELIVERED:
+                return False
+        return True
+
+    def _step_auto_scenarios(self, dt: float) -> None:
+        if not (self.auto_customer_flow or self.auto_random_order):
+            self._auto_order_timer = 0.0
+            return
+
+        _require_positive_finite(self.auto_order_interval, "auto_order_interval")
+        self._auto_order_timer += dt
+        while self._auto_order_timer >= self.auto_order_interval:
+            self._auto_order_timer -= self.auto_order_interval
+            if self.auto_customer_flow:
+                avail = self.customer_flow.available_table_ids()
+                if avail and self.rmap.entrances:
+                    tid = avail[int(self.rng.integers(0, len(avail)))]
+                    self.customer_flow.spawn_group_for_table(tid, auto_order_on_seated=True)
+            elif self.auto_random_order and self.rmap.tables and self.menu_items:
+                tid = self.rmap.tables[int(self.rng.integers(0, len(self.rmap.tables)))].id
+                self.place_random_order(tid)
+
+    def _acquire_pickup_or_wait(self, robot: OmniRobot) -> None:
+        free_wps = [
+            wp
+            for wp in self.rmap.kitchen.pickup_waypoints
+            if wp.id not in self.reserved_waypoints
+        ]
+        if free_wps:
+            wp = min(free_wps, key=lambda w: math.hypot(w.x - robot.x, w.y - robot.y))
+            self._release_parking_slot(robot.id)
+            robot.assigned_parking_slot = None
+            self.reserved_waypoints[wp.id] = robot.id
+            robot.assigned_pickup_id = wp.id
+            robot.state = RobotState.AT_PICKUP_COUNTER
+            self._plan_robot_to(robot, Point2D(wp.x, wp.y))
+            return
+
+        slot = self._allocate_parking_slot(robot.id)
+        robot.assigned_parking_slot = slot
+        robot.assigned_pickup_id = None
+        robot.state = RobotState.WAITING_PICKUP_SLOT
+        if slot is not None and robot.position.distance_to(slot) > PARKING_ARRIVAL_RADIUS:
+            self._plan_robot_to(robot, slot)
+        else:
+            robot.global_path.clear()
+
+    def _promote_waiting_robots(self) -> None:
+        for robot in self.robots:
+            if robot.state != RobotState.WAITING_PICKUP_SLOT:
+                continue
+            free_wps = [
+                wp
+                for wp in self.rmap.kitchen.pickup_waypoints
+                if wp.id not in self.reserved_waypoints
+            ]
+            if not free_wps:
+                break
+            wp = min(free_wps, key=lambda w: math.hypot(w.x - robot.x, w.y - robot.y))
+            self._release_parking_slot(robot.id)
+            robot.assigned_parking_slot = None
+            self.reserved_waypoints[wp.id] = robot.id
+            robot.assigned_pickup_id = wp.id
+            robot.state = RobotState.AT_PICKUP_COUNTER
+            self._plan_robot_to(robot, Point2D(wp.x, wp.y))
+
+    def _ready_dish_count(self) -> int:
+        count = 0
+        for oid in self.ready_queue:
+            order = self._orders_by_id.get(oid)
+            if order is not None and order.status == DishStatus.READY_FOR_DELIVERY:
+                count += 1
+        return count
+
+    def _dispatch_idle_robots(self) -> None:
+        idle_robots = [r for r in self.robots if r.state == RobotState.IDLE_IN_PARKING]
+        if not idle_robots:
+            return
+
+        ready_count = self._ready_dish_count()
+        if ready_count > 0:
+            enroute_capacity = sum(
+                ROBOT_TRAY_CAPACITY - len(r.tray)
+                for r in self.robots
+                if r.state in (RobotState.AT_PICKUP_COUNTER, RobotState.WAITING_PICKUP_SLOT)
+            )
+            wps = self.rmap.kitchen.pickup_waypoints
+            if wps:
+                cx = sum(wp.x for wp in wps) / len(wps)
+                cy = sum(wp.y for wp in wps) / len(wps)
+                pickup_ref = Point2D(cx, cy)
+                while ready_count > enroute_capacity and idle_robots:
+                    robot = min(
+                        idle_robots,
+                        key=lambda r: r.position.distance_to(pickup_ref),
+                    )
+                    idle_robots.remove(robot)
+                    self._acquire_pickup_or_wait(robot)
+                    enroute_capacity += ROBOT_TRAY_CAPACITY - len(robot.tray)
+
+        if not idle_robots:
+            return
+
+        pending_tables: list[int] = []
+        seen_tables: set[int] = set()
+        for order in self.orders:
+            if (
+                order.status == DishStatus.PENDING_PICKUP
+                and order.table_id not in self.table_order_robot
+                and order.table_id not in seen_tables
+                and order.table_id in self._tables_by_id
+            ):
+                seen_tables.add(order.table_id)
+                pending_tables.append(order.table_id)
+
+        for tid in pending_tables:
+            if not idle_robots:
+                break
+            table = self._tables_by_id[tid]
+            wp = table.service_waypoint
+            robot = min(idle_robots, key=lambda r: r.position.distance_to(wp))
+            idle_robots.remove(robot)
+
+            self._release_parking_slot(robot.id)
+            robot.assigned_parking_slot = None
+            robot.target_table_id = tid
+            robot.service_timer = SERVICE_COUNTDOWN_SECONDS
+            robot.waypoint_blocked_timer = 0.0
+            robot.state = RobotState.MOVING_TO_TABLE_ORDER
+            self.table_order_robot[tid] = robot.id
+            self._plan_robot_to(robot, wp)
+
+    def _check_table_arrival(
+        self,
+        robot: OmniRobot,
+        table: Table,
+        dt: float,
+    ) -> bool:
+        wp = table.service_waypoint
+        dist_wp = robot.position.distance_to(wp)
+        if dist_wp <= WAYPOINT_ARRIVAL_RADIUS:
+            robot.waypoint_blocked_timer = 0.0
+            return True
+
+        dist_table = math.hypot(robot.x - table.x, robot.y - table.y)
+        if dist_wp <= WAYPOINT_BLOCKED_RADIUS and dist_table <= MAX_SERVICE_DISTANCE:
+            robot.waypoint_blocked_timer += dt
+            if robot.waypoint_blocked_timer >= WAYPOINT_BLOCKED_TIMEOUT:
+                robot.waypoint_blocked_timer = 0.0
+                return True
+        elif dist_wp > WAYPOINT_BLOCKED_RADIUS:
+            robot.waypoint_blocked_timer = 0.0
+        return False
+
+    def _send_robot_to_parking(self, robot: OmniRobot) -> None:
+        slot = self._allocate_parking_slot(robot.id)
+        robot.assigned_parking_slot = slot
+        robot.target_table_id = None
+        robot.state = RobotState.IDLE_IN_PARKING
+        if slot is not None and robot.position.distance_to(slot) > PARKING_ARRIVAL_RADIUS:
+            self._plan_robot_to(robot, slot)
+        else:
+            robot.global_path.clear()
+
+    def _step_robot_fsm(self, robot: OmniRobot, dt: float) -> bool:
+        """Advance robot FSM by dt; return True if robot should follow global_path via DWA."""
+        if robot.state in (RobotState.IDLE_IN_PARKING, RobotState.WAITING_PICKUP_SLOT):
+            if robot.assigned_parking_slot is None:
+                robot.assigned_parking_slot = self._allocate_parking_slot(robot.id)
+            slot = robot.assigned_parking_slot
+            if slot is not None and robot.position.distance_to(slot) > PARKING_ARRIVAL_RADIUS:
+                if not robot.global_path:
+                    self._plan_robot_to(robot, slot)
+                return True
+            robot.global_path.clear()
+            return False
+
+        if robot.state == RobotState.MOVING_TO_TABLE_ORDER:
+            table = (
+                self._tables_by_id.get(robot.target_table_id)
+                if robot.target_table_id is not None
+                else None
+            )
+            if table is None:
+                self._send_robot_to_parking(robot)
+                return False
+            if self._check_table_arrival(robot, table, dt):
+                robot.state = RobotState.TAKING_ORDER
+                robot.service_timer = SERVICE_COUNTDOWN_SECONDS
+                robot.global_path.clear()
+                return False
+            if not robot.global_path:
+                self._plan_robot_to(robot, table.service_waypoint)
+            return True
+
+        if robot.state == RobotState.TAKING_ORDER:
+            robot.service_timer = max(0.0, robot.service_timer - dt)
+            if robot.service_timer <= 0.0:
+                tid = robot.target_table_id
+                collected = self.collected_orders.setdefault(robot.id, [])
+                for order in self.orders:
+                    if order.table_id == tid and order.status == DishStatus.PENDING_PICKUP:
+                        order.status = DishStatus.ORDER_COLLECTED
+                        order.assigned_robot_id = robot.id
+                        collected.append(order)
+                if tid is not None and self.table_order_robot.get(tid) == robot.id:
+                    del self.table_order_robot[tid]
+                robot.target_table_id = None
+                self._acquire_pickup_or_wait(robot)
+            return False
+
+        if robot.state == RobotState.RETURNING_TO_PICKUP:
+            self._acquire_pickup_or_wait(robot)
+            return bool(robot.global_path)
+
+        if robot.state == RobotState.AT_PICKUP_COUNTER:
+            wp = (
+                self._pickups_by_id.get(robot.assigned_pickup_id)
+                if robot.assigned_pickup_id is not None
+                else None
+            )
+            if wp is None:
+                self._acquire_pickup_or_wait(robot)
+                return False
+            wp_pt = Point2D(wp.x, wp.y)
+            if robot.position.distance_to(wp_pt) <= WAYPOINT_ARRIVAL_RADIUS:
+                for order in self.collected_orders.pop(robot.id, []):
+                    order.status = DishStatus.COOKING
+                    order.assigned_robot_id = None
+
+                while robot.has_tray_space and self.ready_queue:
+                    oid = self.ready_queue.popleft()
+                    order = self._orders_by_id.get(oid)
+                    if order is None or order.status != DishStatus.READY_FOR_DELIVERY:
+                        continue
+                    order.status = DishStatus.IN_TRANSIT
+                    order.assigned_robot_id = robot.id
+                    robot.tray.append(order)
+
+                self._release_pickup_waypoint(robot.id)
+                robot.assigned_pickup_id = None
+
+                if robot.tray:
+                    ordered_tables = order_tables_nearest_neighbor(
+                        robot.position,
+                        [o.table_id for o in robot.tray],
+                        self._tables_by_id,
+                    )
+                    robot.target_table_id = ordered_tables[0]
+                    robot.waypoint_blocked_timer = 0.0
+                    robot.state = RobotState.DELIVERING_FOOD
+                    self._plan_robot_to(
+                        robot,
+                        self._tables_by_id[robot.target_table_id].service_waypoint,
+                    )
+                else:
+                    self._send_robot_to_parking(robot)
+                return False
+
+            if not robot.global_path:
+                self._plan_robot_to(robot, wp_pt)
+            return True
+
+        if robot.state == RobotState.DELIVERING_FOOD:
+            table = (
+                self._tables_by_id.get(robot.target_table_id)
+                if robot.target_table_id is not None
+                else None
+            )
+            if table is None:
+                robot.global_path.clear()
+                return False
+            if self._check_table_arrival(robot, table, dt):
+                robot.state = RobotState.SERVING_FOOD
+                robot.service_timer = SERVICE_COUNTDOWN_SECONDS
+                robot.global_path.clear()
+                return False
+            if not robot.global_path:
+                self._plan_robot_to(robot, table.service_waypoint)
+            return True
+
+        if robot.state == RobotState.SERVING_FOOD:
+            robot.service_timer = max(0.0, robot.service_timer - dt)
+            if robot.service_timer <= 0.0:
+                tid = robot.target_table_id
+                remaining_tray: list[DishOrder] = []
+                for order in robot.tray:
+                    if order.table_id == tid:
+                        order.status = DishStatus.DELIVERED
+                        order.assigned_robot_id = None
+                    else:
+                        remaining_tray.append(order)
+                robot.tray = remaining_tray
+
+                if robot.tray:
+                    ordered_tables = order_tables_nearest_neighbor(
+                        robot.position,
+                        [o.table_id for o in robot.tray],
+                        self._tables_by_id,
+                    )
+                    robot.target_table_id = ordered_tables[0]
+                    robot.waypoint_blocked_timer = 0.0
+                    robot.state = RobotState.DELIVERING_FOOD
+                    self._plan_robot_to(
+                        robot,
+                        self._tables_by_id[robot.target_table_id].service_waypoint,
+                    )
+                elif self._ready_dish_count() > 0:
+                    robot.target_table_id = None
+                    self._acquire_pickup_or_wait(robot)
+                else:
+                    self._send_robot_to_parking(robot)
+            return False
+
+        return False
+
+    def step(
+        self,
+        dt: float = SIM_DT,
+        *,
+        manual_inputs: Mapping[str, ManualKeyInput] | None = None,
+    ) -> None:
+        """Advance the entire simulation by dt seconds."""
+        _require_non_negative_finite(dt, "dt")
+        if self.is_paused or dt == 0.0:
+            return
+
+        self.sim_time += dt
+
+        for order in self.orders:
+            if order.advance_cooking(dt) and order.id not in self.ready_queue:
+                self.ready_queue.append(order.id)
+
+        self._step_auto_scenarios(dt)
+
+        tables_to_auto_order = self.customer_flow.step(
+            dt,
+            table_ready_to_eat=self._is_table_ready_to_eat,
+        )
+        for tid in tables_to_auto_order:
+            self.place_random_order(tid, spawn_customer_if_empty=False)
+
+        for tid in list(self.table_session_orders):
+            if not self.customer_flow.is_table_occupied(tid):
+                oids = self.table_session_orders[tid]
+                if oids and all(
+                    self._orders_by_id[oid].status == DishStatus.DELIVERED
+                    for oid in oids
+                    if oid in self._orders_by_id
+                ):
+                    del self.table_session_orders[tid]
+
+        all_ppl = self.all_people()
+        step_all_people(all_ppl, dt, self.rmap, robots=self.robots, rng=self.rng)
+
+        self._promote_waiting_robots()
+        self._dispatch_idle_robots()
+
+        for robot in self.robots:
+            other_robots = [r for r in self.robots if r.id != robot.id]
+            robot.update_perception(
+                self.lidar,
+                people=all_ppl,
+                other_robots=other_robots,
+                add_noise=self.lidar_noise,
+            )
+
+            if robot.is_manual:
+                robot.dwa_trajectories = []
+                if manual_inputs is not None and robot.id in manual_inputs:
+                    robot.step_manual(
+                        manual_inputs[robot.id],
+                        dt,
+                        dynamic_obstacles=[*all_ppl, *other_robots],
+                    )
+                continue
+
+            should_move = self._step_robot_fsm(robot, dt)
+            if should_move and robot.global_path:
+                dwa = self.dwa_planner.compute_velocity(
+                    robot,
+                    robot.global_path,
+                    robot.last_scan,
+                    people=all_ppl,
+                    other_robots=other_robots,
+                )
+                vx_cmd, vy_cmd, omega_cmd = dwa.vx_body, dwa.vy_body, dwa.omega
+            else:
+                robot.dwa_trajectories = []
+                vx_cmd, vy_cmd, omega_cmd = 0.0, 0.0, 0.0
+
+            robot.step_kinematics(
+                vx_cmd,
+                vy_cmd,
+                omega_cmd,
+                dt,
+                dynamic_obstacles=[*all_ppl, *other_robots],
+            )

@@ -1,5 +1,6 @@
-"""Core domain models, I/O utilities, spatial grids, sensors, planners, and kinematics."""
+"""Core domain models, I/O utilities, spatial grids, sensors, planners, kinematics, and fleet coordination."""
 
+from core.customer_flow import CustomerFlowManager, CustomerGroup
 from core.dwa_planner import (
     DWAConfig,
     DWAResult,
@@ -41,8 +42,13 @@ from core.menu_io import (
     menu_to_dict,
 )
 from core.models import (
+    CUSTOMER_EATING_TIME_MAX,
+    CUSTOMER_EATING_TIME_MIN,
+    CUSTOMER_GROUP_MAX_SIZE,
     CUSTOMER_SPEED_MAX,
     CUSTOMER_SPEED_MIN,
+    CUSTOMER_STAGGER_MAX,
+    CUSTOMER_STAGGER_MIN,
     DEFAULT_CHAIR_RADIUS,
     DEFAULT_MAP_HEIGHT,
     DEFAULT_MAP_WIDTH,
@@ -72,6 +78,8 @@ from core.models import (
     SAFETY_BRAKE_DISTANCE,
     SERVICE_COUNTDOWN_SECONDS,
     SIM_DT,
+    WAYPOINT_BLOCKED_RADIUS,
+    WAYPOINT_BLOCKED_TIMEOUT,
     Chair,
     CircleObstacle,
     DishOrder,
@@ -114,12 +122,18 @@ from core.people_sim import (
     step_customer_person,
     step_roaming_person,
 )
+from core.task_scheduler import TaskScheduler, order_tables_nearest_neighbor
 
 __all__ = [
     "CELL_FREE",
     "CELL_OCCUPIED",
+    "CUSTOMER_EATING_TIME_MAX",
+    "CUSTOMER_EATING_TIME_MIN",
+    "CUSTOMER_GROUP_MAX_SIZE",
     "CUSTOMER_SPEED_MAX",
     "CUSTOMER_SPEED_MIN",
+    "CUSTOMER_STAGGER_MAX",
+    "CUSTOMER_STAGGER_MIN",
     "DEFAULT_CHAIR_RADIUS",
     "DEFAULT_MAP_HEIGHT",
     "DEFAULT_MAP_WIDTH",
@@ -149,8 +163,12 @@ __all__ = [
     "SAFETY_BRAKE_DISTANCE",
     "SERVICE_COUNTDOWN_SECONDS",
     "SIM_DT",
+    "WAYPOINT_BLOCKED_RADIUS",
+    "WAYPOINT_BLOCKED_TIMEOUT",
     "Chair",
     "CircleObstacle",
+    "CustomerFlowManager",
+    "CustomerGroup",
     "DWAConfig",
     "DWAResult",
     "DWATrajectory",
@@ -181,6 +199,7 @@ __all__ = [
     "RobotState",
     "SafetyBrakeResult",
     "Table",
+    "TaskScheduler",
     "ValidationIssue",
     "Wall",
     "apply_acceleration_limits",
@@ -201,6 +220,7 @@ __all__ = [
     "menu_from_dict",
     "menu_to_dict",
     "normalize_angle",
+    "order_tables_nearest_neighbor",
     "plan_astar",
     "plan_dijkstra",
     "plan_path",

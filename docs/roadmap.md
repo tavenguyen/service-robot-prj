@@ -22,7 +22,7 @@ flowchart LR
 | **Phase 1** | Trình thiết kế Bản đồ (`map_editor.py`) | `Done` (100%) | Hoàn thiện toàn bộ tính năng vẽ/validate/JSON + **34/34 unit tests pass**. |
 | **Phase 2** | Lưới, LiDAR & Quy hoạch Toàn cục | `Done` (100%) | Hoàn thiện `core/occupancy_grid.py`, `core/lidar.py`, `core/global_planners.py` + đồng bộ `map_validator.py` + **19/19 unit tests pass**. |
 | **Phase 3** | Động học, Omni-DWA & An toàn | `Done` (100%) | Hoàn thiện `core/omni_robot.py`, `core/dwa_planner.py`, `core/people_sim.py` + **41/41 unit tests pass** (tổng **116/116**). |
-| **Phase 4** | Điều phối Đa Robot & Nhà bếp | `Not Started` | Chưa tạo `task_scheduler.py`. |
+| **Phase 4** | Điều phối Đa Robot & Nhà bếp | `Done` (100%) | Hoàn thiện `core/task_scheduler.py`, `core/customer_flow.py` (2 pha, FIFO-3 + Nearest Neighbor, 5 edge cases, Customer Flow) + **9/9 unit tests pass** (tổng **125/125**). |
 | **Phase 5** | Giao diện Mô phỏng Chính (`main_sim.py`) | `Not Started` | Chưa tạo `sim_canvas.py`, `order_dialog.py`, `control_panel.py`, `main_sim.py`. |
 | **Phase 6** | Kiểm thử, Benchmark & Báo cáo | `Not Started` | Chưa có tests lõi mô phỏng, số liệu benchmark và bài tutorial. |
 
@@ -71,15 +71,16 @@ flowchart LR
 
 ---
 
-### Phase 4: Điều phối Đa Robot & Nhà bếp (`Not Started`)
+### Phase 4: Điều phối Đa Robot & Nhà bếp (`Done`)
 * **Mục tiêu:** Hiện thực hóa bộ lập lịch đội robot, trạng thái bếp và toàn bộ kịch bản phục vụ 2 pha.
-* **Deliverables:** `core/task_scheduler.py`.
-* **Công việc chính:**
-  * Quản lý `parking_zone` (`reserved_slots`, hard cap $N_{\max}$) và `pickup_waypoints` (`reserved_waypoints`, `WAITING_PICKUP_SLOT`).
+* **Deliverables (đã xong):** [core/task_scheduler.py](../core/task_scheduler.py), [core/customer_flow.py](../core/customer_flow.py), [tests/test_task_scheduler.py](../tests/test_task_scheduler.py).
+* **Công việc chính (đã hoàn thành):**
+  * Quản lý `parking_zone` (`reserved_slots`, hard cap $N_{\max}$) và `pickup_waypoints` (`reserved_waypoints`, `WAITING_PICKUP_SLOT` tự động đẩy lên `AT_PICKUP_COUNTER`).
   * State Machine 9 trạng thái cho `OmniRobot` và vòng đời 6 trạng thái cho `DishOrder`.
-  * Phục vụ 2 pha: Phase 1 nhận trọn phiếu ($2.0\text{s}$), bếp nấu độc lập từng món theo `prep_time`; Phase 2 gom tối đa 3 khay + sắp xếp bàn bằng **Nearest Neighbor** + giao cuốn chiếu ($2.0\text{s}$/bàn).
-  * Xử lý đủ 5 tình huống biên: cộng dồn order, bàn gọi $> 3$ món, `PEOPLE` chặn waypoint $> 2.0\text{s}$, `- Remove Robot` re-queue, chuyển `Auto` $\leftrightarrow$ `Manual`.
-* **Done Criteria:** Chạy kịch bản headless đa robot từ lúc gọi món đến khi mọi `DishOrder` đạt `DELIVERED` không bị rò rỉ slot hay kẹt trạng thái.
+  * Phục vụ 2 pha: Phase 1 nhận trọn phiếu ($2.0\text{s}$), bếp nấu độc lập từng món theo `prep_time`; Phase 2 gom tối đa 3 khay theo FIFO + sắp xếp bàn bằng **Nearest Neighbor** + giao cuốn chiếu ($2.0\text{s}$/bàn).
+  * Customer Group Flow 5 trạng thái (`ENTERING` $\rightarrow$ `SEATED_WAITING` $\rightarrow$ `EATING` $\rightarrow$ `EXITING` $\rightarrow$ `EXITED`), Hybrid Trigger, `Auto Customer Flow`, `Auto Random Order`, `Pause` / `Resume` / `Reset`.
+  * Xử lý đủ 5 tình huống biên: cộng dồn order, bàn gọi $> 3$ món, `PEOPLE` chặn waypoint $> 2.0\text{s}$ ($\le 0.8\text{m}$ / $\le 1.2\text{m}$ tâm bàn), `- Remove Robot` re-queue, chuyển `Auto` $\leftrightarrow$ `Manual` & đổi `A*` $\leftrightarrow$ `Dijkstra` giữa chừng.
+* **Done Criteria:** Chạy kịch bản headless đa robot trên `default_map.json` (3 robot, 8 món) đạt `8/8 DELIVERED` (`78.70s` mô phỏng) với `0` slot/waypoint rò rỉ; **9/9 tests pass** (tổng suite **125/125 tests pass**).
 
 ---
 
