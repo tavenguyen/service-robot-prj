@@ -23,7 +23,7 @@ flowchart LR
 | **Phase 2** | Lưới, LiDAR & Quy hoạch Toàn cục | `Done` (100%) | Hoàn thiện `core/occupancy_grid.py`, `core/lidar.py`, `core/global_planners.py` + đồng bộ `map_validator.py` + **19/19 unit tests pass**. |
 | **Phase 3** | Động học, Omni-DWA & An toàn | `Done` (100%) | Hoàn thiện `core/omni_robot.py`, `core/dwa_planner.py`, `core/people_sim.py` + **41/41 unit tests pass** (tổng **116/116**). |
 | **Phase 4** | Điều phối Đa Robot & Nhà bếp | `Done` (100%) | Hoàn thiện `core/task_scheduler.py`, `core/customer_flow.py` (2 pha, FIFO-3 + Nearest Neighbor, 5 edge cases, Customer Flow) + **9/9 unit tests pass** (tổng **125/125**). |
-| **Phase 5** | Giao diện Mô phỏng Chính (`main_sim.py`) | `Not Started` | Chưa tạo `sim_canvas.py`, `order_dialog.py`, `control_panel.py`, `main_sim.py`. |
+| **Phase 5** | Giao diện Mô phỏng Chính (`main_sim.py`) | `Done` (100%) | Hoàn thiện `ui/sim_canvas.py`, `ui/order_dialog.py`, `ui/control_panel.py`, `main_sim.py` ($20\text{ Hz}$, 6 lớp Debug, `W/S/A/D/Q/E`) + **7/7 UI tests pass** (tổng **132/132**). |
 | **Phase 6** | Kiểm thử, Benchmark & Báo cáo | `Not Started` | Chưa có tests lõi mô phỏng, số liệu benchmark và bài tutorial. |
 
 ---
@@ -84,14 +84,14 @@ flowchart LR
 
 ---
 
-### Phase 5: Giao diện Mô phỏng Chính (`Not Started`)
+### Phase 5: Giao diện Mô phỏng Chính (`Done`)
 * **Mục tiêu:** Kết nối tầng lõi với ứng dụng PyQt5 `main_sim.py` chạy thời gian thực $20\text{ Hz}$.
-* **Deliverables:** `ui/sim_canvas.py`, `ui/order_dialog.py`, `ui/control_panel.py`, `main_sim.py`.
-* **Công việc chính:**
+* **Deliverables (đã xong):** [ui/sim_canvas.py](../ui/sim_canvas.py), [ui/order_dialog.py](../ui/order_dialog.py), [ui/control_panel.py](../ui/control_panel.py), [main_sim.py](../main_sim.py), [tests/test_main_sim_ui.py](../tests/test_main_sim_ui.py).
+* **Công việc chính (đã hoàn thành):**
   * Canvas 70% hiển thị sàn nhà hàng, robot (`ID`, khay `0/3–3/3`, trục `Body Frame`), `PEOPLE`, và 6 lớp Debug bật/tắt độc lập (`Global Grid`, `Local Occupancy Grid`, `Planned Path`, `LiDAR 360°`, `DWA Trajectories`, `Body Frame`).
-  * `OrderDialog` click bàn chọn món theo 5 nhóm (`category`) hoặc `Random Order`.
-  * Panel 30%: Quản lý đội robot (`+ Add` khóa tại $N_{\max}$, `- Remove`, `Auto/Manual`, chọn `A*/Dijkstra` riêng từng robot, Benchmark Metrics), bảng Order 4 cột thời gian thực, điều khiển kịch bản (`Auto Random Order`, slider `People` $0 - 15$, `Start / Pause / Reset`).
-* **Done Criteria:** Chạy mượt $20\text{ Hz}$, đổi `A*` $\leftrightarrow$ `Dijkstra` hoặc `Auto` $\leftrightarrow$ `Manual` giữa chừng hoạt động đúng; `Pause` đóng băng mọi bộ đếm; `Reset` khôi phục sạch trạng thái ban đầu.
+  * `OrderDialog` click bàn chọn món theo 5 nhóm (`category`) hoặc `Random Order` (1-click).
+  * Panel 30%: Quản lý đội robot (`+ Add` khóa tại $N_{\max}$, `- Remove` re-queue, `Auto/Manual` + `W/S/A/D/Q/E`, chọn `A*/Dijkstra` riêng từng robot, Benchmark Metrics), bảng Order 4 cột thời gian thực, điều khiển kịch bản (`Auto Customer Flow`, `Auto Random Order` + slider chu kỳ, slider `Roaming People` $0 - 15$, `Start / Pause / Reset`).
+* **Done Criteria:** Chạy mượt $20\text{ Hz}$ (mặc định `R1` `A*` & `R2` `Dijkstra`), đổi `A*` $\leftrightarrow$ `Dijkstra` hoặc `Auto` $\leftrightarrow$ `Manual` giữa chừng hoạt động đúng; `Pause` đóng băng mọi bộ đếm; `Reset` khôi phục sạch trạng thái ban đầu; **7/7 UI tests pass** (tổng suite **132/132 tests pass**).
 
 ---
 

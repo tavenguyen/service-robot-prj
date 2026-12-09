@@ -1,0 +1,358 @@
+"""Headless PyQt5 UI test suite for MainSimWindow."""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PyQt5.QtCore import QEvent, Qt, QTimer
+from PyQt5.QtGui import QKeyEvent, QMouseEvent
+from PyQt5.QtWidgets import QApplication, QDialog
+
+from core.models import DishStatus, PlannerType, RobotState
+from main_sim import MainSimWindow
+from ui.order_dialog import OrderDialog
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QApplication:
+    """Provide a single shared QApplication instance for offscreen UI tests."""
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _make_window() -> MainSimWindow:
+    return MainSimWindow(
+        Path("config/default_map.json"),
+        Path("config/menu.json"),
+        auto_start=False,
+    )
+
+
+def _click_world(window: MainSimWindow, wx: float, wy: float) -> None:
+    pt = window.canvas.transform.world_to_screen(wx, wy)
+    event = QMouseEvent(
+        QEvent.MouseButtonPress,
+        pt,
+        Qt.LeftButton,
+        Qt.LeftButton,
+        Qt.NoModifier,
+    )
+    window.canvas.mousePressEvent(event)
+
+
+def _send_key(
+    qapp: QApplication,
+    window: MainSimWindow,
+    event_type: QEvent.Type,
+    key: int,
+) -> None:
+    ev = QKeyEvent(event_type, key, Qt.NoModifier)
+    qapp.sendEvent(window, ev)
+
+
+def test_startup_defaults_and_add_robot_capacity_lock(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        assert len(window.scheduler.robots) == 2
+        r1 = window.scheduler.get_robot("R1")
+        r2 = window.scheduler.get_robot("R2")
+        assert r1 is not None and r1.planner_type == PlannerType.ASTAR
+        assert r2 is not None and r2.planner_type == PlannerType.DIJKSTRA
+        assert window.scheduler.n_max == 24
+
+        panel = window.control_panel
+        assert panel.chk_body_frame.isChecked() is True
+        assert panel.chk_planned_path.isChecked() is True
+        assert panel.chk_global_grid.isChecked() is False
+        assert panel.chk_local_grid.isChecked() is False
+        assert panel.chk_lidar.isChecked() is False
+        assert panel.chk_dwa.isChecked() is False
+        assert window.canvas.debug_layers.body_frame is True
+        assert window.canvas.debug_layers.planned_path is True
+
+        while len(window.scheduler.robots) < window.scheduler.n_max:
+            assert panel.btn_add_robot.isEnabled() is True
+            panel.btn_add_robot.click()
+
+        assert len(window.scheduler.robots) == 24
+        assert panel.btn_add_robot.isEnabled() is False
+        assert panel.lbl_capacity.text() == "Robots: 24 / 24"
+    finally:
+        window.close()
+
+
+def test_order_dialog_and_realtime_order_table(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        # Direct OrderDialog verification: 5 tabs, 26 items, spinbox selection
+        dlg = OrderDialog(1, window.scheduler.menu_items, rng=window.scheduler.rng)
+        assert dlg.tabs.count() == 5
+        assert len(dlg._spinboxes) == 26
+        assert dlg.btn_confirm.isEnabled() is False
+
+        first_item = window.scheduler.menu_items[0]
+        dlg._spinboxes[first_item.id].setValue(2)
+        assert dlg.btn_confirm.isEnabled() is True
+        dlg.btn_confirm.click()
+        assert dlg.result() == QDialog.Accepted
+        assert len(dlg.selected_items()) == 2
+
+        # Direct Random Order verification
+        dlg_rand = OrderDialog(2, window.scheduler.menu_items, rng=window.scheduler.rng)
+        dlg_rand.btn_random.click()
+        assert dlg_rand.result() == QDialog.Accepted
+        assert 1 <= len(dlg_rand.selected_items()) <= 4
+
+        # Full canvas click -> modal OrderDialog -> Random Order -> table_orders sync
+        table1 = window.scheduler.rmap.tables[0]
+
+        def _accept_modal_random() -> None:
+            modal = QApplication.activeModalWidget()
+            assert isinstance(modal, OrderDialog)
+            modal.btn_random.click()
+
+        QTimer.singleShot(0, _accept_modal_random)
+        _click_world(window, table1.x, table1.y)
+
+        orders_tbl = window.control_panel.table_orders
+        assert orders_tbl.columnCount() == 4
+        assert orders_tbl.rowCount() >= 1
+        assert orders_tbl.item(0, 0).text() == f"Bàn {table1.id}"
+        assert orders_tbl.item(0, 1).text() != ""
+        assert orders_tbl.item(0, 2).text() != ""
+        assert orders_tbl.item(0, 3).text() == "-"
+    finally:
+        window.close()
+
+
+def test_midflight_planner_switch_updates_metrics(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        table1 = window.scheduler.rmap.tables[0]
+        item = window.scheduler.menu_items[0]
+        window.scheduler.place_order(table1.id, [item], spawn_customer_if_empty=False)
+
+        r1 = window.scheduler.get_robot("R1")
+        assert r1 is not None
+        for _ in range(250):
+            window.step_once()
+            if r1.state in (
+                RobotState.MOVING_TO_TABLE_ORDER,
+                RobotState.RETURNING_TO_PICKUP,
+                RobotState.DELIVERING_FOOD,
+            ):
+                break
+
+        assert r1.state in (
+            RobotState.MOVING_TO_TABLE_ORDER,
+            RobotState.RETURNING_TO_PICKUP,
+            RobotState.DELIVERING_FOOD,
+        )
+        panel = window.control_panel
+        panel.combo_active_robot.setCurrentIndex(panel.combo_active_robot.findData("R1"))
+
+        dijkstra_idx = panel.combo_planner.findData(PlannerType.DIJKSTRA.value)
+        panel.combo_planner.setCurrentIndex(dijkstra_idx)
+        assert r1.planner_type == PlannerType.DIJKSTRA
+        assert r1.last_visited_nodes > 0
+        assert f"{r1.last_visited_nodes}" in panel.lbl_visited_nodes.text()
+        assert f"{r1.last_plan_time_ms:.1f} ms" in panel.lbl_plan_time.text()
+
+        astar_idx = panel.combo_planner.findData(PlannerType.ASTAR.value)
+        panel.combo_planner.setCurrentIndex(astar_idx)
+        assert r1.planner_type == PlannerType.ASTAR
+        assert r1.last_visited_nodes > 0
+        assert f"{r1.last_visited_nodes}" in panel.lbl_visited_nodes.text()
+    finally:
+        window.close()
+
+
+def test_manual_mode_wasdqe_movement_and_restore(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        r1 = window.scheduler.get_robot("R1")
+        assert r1 is not None
+        prev_state = r1.state
+
+        panel = window.control_panel
+        panel.btn_toggle_manual.click()
+        assert r1.is_manual is True
+        assert r1.prev_state == prev_state
+        assert "Manual:" in window.lbl_status_manual.text()
+
+        start_x, start_y, start_theta = r1.x, r1.y, r1.theta
+
+        # Rotate CCW with Q
+        _send_key(qapp, window, QEvent.KeyPress, Qt.Key_Q)
+        for _ in range(10):
+            window.step_once()
+        _send_key(qapp, window, QEvent.KeyRelease, Qt.Key_Q)
+        assert not math.isclose(r1.theta, start_theta, abs_tol=1e-4)
+
+        # Move forward/strafe with W/A/S/D/E and verify robot stays inside map bounds & wall-safe
+        _send_key(qapp, window, QEvent.KeyPress, Qt.Key_W)
+        for _ in range(12):
+            window.step_once()
+        _send_key(qapp, window, QEvent.KeyRelease, Qt.Key_W)
+        assert math.hypot(r1.x - start_x, r1.y - start_y) > 0.01
+
+        _send_key(qapp, window, QEvent.KeyPress, Qt.Key_D)
+        _send_key(qapp, window, QEvent.KeyPress, Qt.Key_E)
+        for _ in range(6):
+            window.step_once()
+        _send_key(qapp, window, QEvent.KeyRelease, Qt.Key_D)
+        _send_key(qapp, window, QEvent.KeyRelease, Qt.Key_E)
+
+        for wall in window.scheduler.rmap.walls:
+            assert not wall.contains_point(r1.x, r1.y, pad=r1.radius - 0.02)
+
+        # Exit Manual mode restores prev_state and clears pressed keys
+        panel.btn_toggle_manual.click()
+        assert r1.is_manual is False
+        assert r1.state == prev_state
+        assert window._pressed_keys == set()
+        assert window.lbl_status_manual.text() == ""
+    finally:
+        window.close()
+
+
+def test_remove_robot_requeues_active_order(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        table1 = window.scheduler.rmap.tables[0]
+        item = window.scheduler.menu_items[0]
+        created = window.scheduler.place_order(
+            table1.id, [item], spawn_customer_if_empty=False
+        )
+        order = created[0]
+
+        for _ in range(300):
+            window.step_once()
+            if order.assigned_robot_id is not None:
+                break
+
+        assigned_id = order.assigned_robot_id
+        assert assigned_id is not None
+
+        panel = window.control_panel
+        idx = panel.combo_active_robot.findData(assigned_id)
+        panel.combo_active_robot.setCurrentIndex(idx)
+        panel.btn_remove_robot.click()
+
+        assert window.scheduler.get_robot(assigned_id) is None
+        assert len(window.scheduler.robots) == 1
+        assert order.assigned_robot_id is None
+        assert order.status in (
+            DishStatus.READY_FOR_DELIVERY,
+            DishStatus.PENDING_PICKUP,
+        )
+        assert panel.table_orders.item(0, 3).text() == "-"
+    finally:
+        window.close()
+
+
+def test_debug_layer_checkboxes_and_canvas_grab(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        panel = window.control_panel
+        checkboxes = [
+            panel.chk_global_grid,
+            panel.chk_local_grid,
+            panel.chk_planned_path,
+            panel.chk_lidar,
+            panel.chk_dwa,
+            panel.chk_body_frame,
+        ]
+        for chk in checkboxes:
+            chk.setChecked(True)
+
+        layers = window.canvas.debug_layers
+        assert layers.global_grid is True
+        assert layers.local_grid is True
+        assert layers.planned_path is True
+        assert layers.lidar is True
+        assert layers.dwa_trajectories is True
+        assert layers.body_frame is True
+
+        pixmap = window.canvas.grab()
+        assert not pixmap.isNull()
+        assert pixmap.width() > 0
+        assert pixmap.height() > 0
+
+        for chk in checkboxes:
+            chk.setChecked(False)
+        layers_off = window.canvas.debug_layers
+        assert layers_off.global_grid is False
+        assert layers_off.local_grid is False
+        assert layers_off.planned_path is False
+        assert layers_off.lidar is False
+        assert layers_off.dwa_trajectories is False
+        assert layers_off.body_frame is False
+    finally:
+        window.close()
+
+
+def test_pause_start_reset_and_scenario_controls(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        panel = window.control_panel
+        panel.slider_roaming_people.setValue(4)
+        assert len(window.scheduler.roaming_people) == 4
+
+        panel.chk_auto_customer_flow.setChecked(True)
+        panel.chk_auto_random_order.setChecked(True)
+        assert window.scheduler.auto_customer_flow is True
+        assert window.scheduler.auto_random_order is True
+
+        table1 = window.scheduler.rmap.tables[0]
+        item = window.scheduler.menu_items[0]
+        created = window.scheduler.place_order(
+            table1.id, [item], spawn_customer_if_empty=True
+        )
+        order = created[0]
+        for _ in range(5):
+            window.step_once()
+
+        r1 = window.scheduler.get_robot("R1")
+        r2 = window.scheduler.get_robot("R2")
+        assert r1 is not None and r2 is not None
+
+        # Pause freezes sim_time, cooking timer, and robot pose; canvas clicks still work
+        panel.btn_pause.click()
+        assert window.scheduler.is_paused is True
+        t0 = window.scheduler.sim_time
+        prep0 = order.remaining_prep_time
+        pose0 = (r1.x, r1.y, r1.theta)
+
+        for _ in range(5):
+            window.step_once()
+        assert window.scheduler.sim_time == t0
+        assert order.remaining_prep_time == prep0
+        assert (r1.x, r1.y, r1.theta) == pose0
+
+        _click_world(window, r2.x, r2.y)
+        assert window._active_robot_id == "R2"
+
+        # Start resumes stepping
+        panel.btn_start.click()
+        assert window.scheduler.is_paused is False
+        window.step_once()
+        assert window.scheduler.sim_time > t0
+
+        # Reset clears orders/people, returns robots to parking, resets roaming slider to 0
+        panel.btn_reset.click()
+        assert window.scheduler.orders == []
+        assert window.scheduler.all_people() == []
+        assert window.scheduler.sim_time == 0.0
+        assert panel.slider_roaming_people.value() == 0
+        for robot in window.scheduler.robots:
+            assert robot.state == RobotState.IDLE_IN_PARKING
+    finally:
+        window.close()

@@ -1,0 +1,404 @@
+"""Right-side control panel widget for the restaurant robot simulator."""
+
+from __future__ import annotations
+
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.models import ROBOT_TRAY_CAPACITY, PlannerType
+from core.task_scheduler import TaskScheduler
+
+
+class ControlPanel(QWidget):
+    """Control panel with fleet management, debug layers, order queue, and scenario controls."""
+
+    add_robot_requested = pyqtSignal()
+    remove_robot_requested = pyqtSignal(str)
+    active_robot_changed = pyqtSignal(str)
+    manual_mode_toggled = pyqtSignal(bool)
+    planner_changed = pyqtSignal(str, str)
+    debug_layers_changed = pyqtSignal(dict)
+    auto_customer_flow_toggled = pyqtSignal(bool)
+    auto_random_order_toggled = pyqtSignal(bool)
+    auto_order_interval_changed = pyqtSignal(float)
+    roaming_people_changed = pyqtSignal(int)
+    start_requested = pyqtSignal()
+    pause_requested = pyqtSignal()
+    reset_requested = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._syncing: bool = False
+        self._init_ui()
+        self._connect_signals()
+
+    def _init_ui(self) -> None:
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll_area = QScrollArea(self)
+        scroll_area.setWidgetResizable(True)
+        outer_layout.addWidget(scroll_area)
+
+        content = QWidget(scroll_area)
+        scroll_area.setWidget(content)
+
+        main_layout = QVBoxLayout(content)
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.setSpacing(10)
+
+        main_layout.addWidget(self._build_fleet_group())
+        main_layout.addWidget(self._build_orders_group(), stretch=1)
+        main_layout.addWidget(self._build_scenario_group())
+
+    def _build_fleet_group(self) -> QGroupBox:
+        group = QGroupBox("Đội Robot, Debug & Metrics", self)
+        layout = QVBoxLayout(group)
+        layout.setSpacing(6)
+
+        fleet_btn_row = QHBoxLayout()
+        self.btn_add_robot = QPushButton("+ Add Robot", group)
+        self.btn_remove_robot = QPushButton("- Remove Robot", group)
+        self.lbl_capacity = QLabel("Robots: 0 / 0", group)
+        fleet_btn_row.addWidget(self.btn_add_robot)
+        fleet_btn_row.addWidget(self.btn_remove_robot)
+        fleet_btn_row.addWidget(self.lbl_capacity)
+        layout.addLayout(fleet_btn_row)
+
+        selector_form = QFormLayout()
+        selector_form.setContentsMargins(0, 0, 0, 0)
+        self.combo_active_robot = QComboBox(group)
+        selector_form.addRow("Robot đang chọn:", self.combo_active_robot)
+
+        self.combo_planner = QComboBox(group)
+        self.combo_planner.addItem("A*", PlannerType.ASTAR.value)
+        self.combo_planner.addItem("Dijkstra", PlannerType.DIJKSTRA.value)
+        selector_form.addRow("Thuật toán:", self.combo_planner)
+        layout.addLayout(selector_form)
+
+        self.btn_toggle_manual = QPushButton("Chế độ: Auto", group)
+        self.btn_toggle_manual.setCheckable(True)
+        layout.addWidget(self.btn_toggle_manual)
+
+        debug_label = QLabel("Lớp hiển thị Debug:", group)
+        layout.addWidget(debug_label)
+
+        self.chk_global_grid = QCheckBox("Global Grid", group)
+        self.chk_local_grid = QCheckBox("Local Occupancy Grid", group)
+        self.chk_planned_path = QCheckBox("Planned Path", group)
+        self.chk_planned_path.setChecked(True)
+        self.chk_lidar = QCheckBox("LiDAR 360°", group)
+        self.chk_dwa = QCheckBox("DWA Trajectories", group)
+        self.chk_body_frame = QCheckBox("Body Frame", group)
+        self.chk_body_frame.setChecked(True)
+
+        for chk in (
+            self.chk_global_grid,
+            self.chk_local_grid,
+            self.chk_planned_path,
+            self.chk_lidar,
+            self.chk_dwa,
+            self.chk_body_frame,
+        ):
+            layout.addWidget(chk)
+
+        self.lbl_robot_state = QLabel(f"State: - | Tray: 0/{ROBOT_TRAY_CAPACITY}", group)
+        self.lbl_plan_time = QLabel("Plan Time: 0.0 ms", group)
+        self.lbl_visited_nodes = QLabel("Visited Nodes: 0", group)
+        self.lbl_distance = QLabel("Distance: 0.00 m", group)
+
+        for lbl in (
+            self.lbl_robot_state,
+            self.lbl_plan_time,
+            self.lbl_visited_nodes,
+            self.lbl_distance,
+        ):
+            layout.addWidget(lbl)
+
+        return group
+
+    def _build_orders_group(self) -> QGroupBox:
+        group = QGroupBox("Hàng đợi & Bàn chưa phục vụ", self)
+        layout = QVBoxLayout(group)
+
+        self.table_orders = QTableWidget(0, 4, group)
+        self.table_orders.setHorizontalHeaderLabels(
+            ["Bàn", "Danh sách món", "Trạng thái", "Robot"]
+        )
+        self.table_orders.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table_orders.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table_orders.verticalHeader().setVisible(False)
+
+        header = self.table_orders.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+
+        layout.addWidget(self.table_orders)
+        return group
+
+    def _build_scenario_group(self) -> QGroupBox:
+        group = QGroupBox("Điều khiển Kịch bản", self)
+        layout = QVBoxLayout(group)
+        layout.setSpacing(6)
+
+        self.chk_auto_customer_flow = QCheckBox("Auto Customer Flow", group)
+        self.chk_auto_random_order = QCheckBox("Auto Random Order", group)
+        layout.addWidget(self.chk_auto_customer_flow)
+        layout.addWidget(self.chk_auto_random_order)
+
+        interval_row = QHBoxLayout()
+        self.lbl_order_interval = QLabel("Chu kỳ: 8s", group)
+        self.slider_order_interval = QSlider(Qt.Horizontal, group)
+        self.slider_order_interval.setRange(2, 21)
+        self.slider_order_interval.setValue(8)
+        interval_row.addWidget(self.lbl_order_interval)
+        interval_row.addWidget(self.slider_order_interval)
+        layout.addLayout(interval_row)
+
+        roaming_row = QHBoxLayout()
+        self.lbl_roaming_people = QLabel("Roaming People: 0", group)
+        self.slider_roaming_people = QSlider(Qt.Horizontal, group)
+        self.slider_roaming_people.setRange(0, 15)
+        self.slider_roaming_people.setValue(0)
+        roaming_row.addWidget(self.lbl_roaming_people)
+        roaming_row.addWidget(self.slider_roaming_people)
+        layout.addLayout(roaming_row)
+
+        sim_btn_row = QHBoxLayout()
+        self.btn_start = QPushButton("Start", group)
+        self.btn_pause = QPushButton("Pause", group)
+        self.btn_reset = QPushButton("Reset", group)
+        sim_btn_row.addWidget(self.btn_start)
+        sim_btn_row.addWidget(self.btn_pause)
+        sim_btn_row.addWidget(self.btn_reset)
+        layout.addLayout(sim_btn_row)
+
+        self.lbl_sim_time = QLabel("Sim Time: 0.0s | Running", group)
+        layout.addWidget(self.lbl_sim_time)
+
+        return group
+
+    def _connect_signals(self) -> None:
+        self.btn_add_robot.clicked.connect(self._on_add_robot_clicked)
+        self.btn_remove_robot.clicked.connect(self._on_remove_robot_clicked)
+        self.combo_active_robot.currentIndexChanged.connect(self._on_active_robot_changed)
+        self.btn_toggle_manual.toggled.connect(self._on_manual_toggled)
+        self.combo_planner.currentIndexChanged.connect(self._on_planner_changed)
+
+        for chk in (
+            self.chk_global_grid,
+            self.chk_local_grid,
+            self.chk_planned_path,
+            self.chk_lidar,
+            self.chk_dwa,
+            self.chk_body_frame,
+        ):
+            chk.toggled.connect(self._on_debug_layer_toggled)
+
+        self.chk_auto_customer_flow.toggled.connect(self._on_auto_customer_flow_toggled)
+        self.chk_auto_random_order.toggled.connect(self._on_auto_random_order_toggled)
+        self.slider_order_interval.valueChanged.connect(self._on_order_interval_changed)
+        self.slider_roaming_people.valueChanged.connect(self._on_roaming_people_changed)
+        self.btn_start.clicked.connect(self._on_start_clicked)
+        self.btn_pause.clicked.connect(self._on_pause_clicked)
+        self.btn_reset.clicked.connect(self._on_reset_clicked)
+
+    def _on_add_robot_clicked(self) -> None:
+        if not self._syncing:
+            self.add_robot_requested.emit()
+
+    def _on_remove_robot_clicked(self) -> None:
+        if self._syncing:
+            return
+        robot_id = self.selected_robot_id()
+        if robot_id is not None:
+            self.remove_robot_requested.emit(robot_id)
+
+    def _on_active_robot_changed(self, _index: int) -> None:
+        if self._syncing:
+            return
+        robot_id = self.selected_robot_id()
+        if robot_id is not None:
+            self.active_robot_changed.emit(robot_id)
+
+    def _on_manual_toggled(self, checked: bool) -> None:
+        self.btn_toggle_manual.setText(
+            "Chế độ: Manual (W/S/A/D/Q/E)" if checked else "Chế độ: Auto"
+        )
+        if not self._syncing:
+            self.manual_mode_toggled.emit(checked)
+
+    def _on_planner_changed(self, _index: int) -> None:
+        if self._syncing:
+            return
+        robot_id = self.selected_robot_id()
+        planner_val = self.combo_planner.currentData()
+        if robot_id is not None and isinstance(planner_val, str):
+            self.planner_changed.emit(robot_id, planner_val)
+
+    def _on_debug_layer_toggled(self, _checked: bool) -> None:
+        if not self._syncing:
+            self.debug_layers_changed.emit(self.debug_layer_dict())
+
+    def _on_auto_customer_flow_toggled(self, checked: bool) -> None:
+        if not self._syncing:
+            self.auto_customer_flow_toggled.emit(checked)
+
+    def _on_auto_random_order_toggled(self, checked: bool) -> None:
+        if not self._syncing:
+            self.auto_random_order_toggled.emit(checked)
+
+    def _on_order_interval_changed(self, value: int) -> None:
+        self.lbl_order_interval.setText(f"Chu kỳ: {value}s")
+        if not self._syncing:
+            self.auto_order_interval_changed.emit(float(value))
+
+    def _on_roaming_people_changed(self, value: int) -> None:
+        self.lbl_roaming_people.setText(f"Roaming People: {value}")
+        if not self._syncing:
+            self.roaming_people_changed.emit(value)
+
+    def _on_start_clicked(self) -> None:
+        if not self._syncing:
+            self.start_requested.emit()
+
+    def _on_pause_clicked(self) -> None:
+        if not self._syncing:
+            self.pause_requested.emit()
+
+    def _on_reset_clicked(self) -> None:
+        if not self._syncing:
+            self.reset_requested.emit()
+
+    def debug_layer_dict(self) -> dict[str, bool]:
+        """Return a mapping of debug layer keys to their current visibility flags."""
+        return {
+            "global_grid": self.chk_global_grid.isChecked(),
+            "local_grid": self.chk_local_grid.isChecked(),
+            "planned_path": self.chk_planned_path.isChecked(),
+            "lidar": self.chk_lidar.isChecked(),
+            "dwa_trajectories": self.chk_dwa.isChecked(),
+            "body_frame": self.chk_body_frame.isChecked(),
+        }
+
+    def selected_robot_id(self) -> str | None:
+        """Return the currently selected robot ID in the active-robot combo box."""
+        if self.combo_active_robot.count() == 0:
+            return None
+        data = self.combo_active_robot.currentData()
+        if isinstance(data, str) and data:
+            return data
+        text = self.combo_active_robot.currentText()
+        return text if text else None
+
+    def sync_from_scheduler(
+        self,
+        scheduler: TaskScheduler,
+        active_robot_id: str | None,
+    ) -> str | None:
+        """Synchronize all panel widgets from scheduler state without emitting user signals."""
+        self._syncing = True
+        try:
+            self.lbl_capacity.setText(f"Robots: {len(scheduler.robots)} / {scheduler.n_max}")
+            self.btn_add_robot.setEnabled(scheduler.can_add_robot)
+            self.btn_remove_robot.setEnabled(bool(scheduler.robots))
+
+            robot_ids = [robot.id for robot in scheduler.robots]
+            existing_ids = [
+                self.combo_active_robot.itemText(i)
+                for i in range(self.combo_active_robot.count())
+            ]
+            if existing_ids != robot_ids:
+                self.combo_active_robot.clear()
+                for rid in robot_ids:
+                    self.combo_active_robot.addItem(rid, rid)
+
+            if active_robot_id in robot_ids:
+                resolved_id: str | None = active_robot_id
+            elif robot_ids:
+                resolved_id = robot_ids[0]
+            else:
+                resolved_id = None
+
+            if resolved_id is not None:
+                self.combo_active_robot.setCurrentIndex(robot_ids.index(resolved_id))
+
+            active_robot = scheduler.get_robot(resolved_id) if resolved_id is not None else None
+            if active_robot is not None:
+                self.btn_toggle_manual.setEnabled(True)
+                self.btn_toggle_manual.setChecked(active_robot.is_manual)
+                self.btn_toggle_manual.setText(
+                    "Chế độ: Manual (W/S/A/D/Q/E)"
+                    if active_robot.is_manual
+                    else "Chế độ: Auto"
+                )
+                self.combo_planner.setEnabled(True)
+                planner_idx = self.combo_planner.findData(active_robot.planner_type.value)
+                if planner_idx >= 0:
+                    self.combo_planner.setCurrentIndex(planner_idx)
+                self.lbl_robot_state.setText(
+                    f"State: {active_robot.state.value} | "
+                    f"Tray: {active_robot.tray_count}/{ROBOT_TRAY_CAPACITY}"
+                )
+                self.lbl_plan_time.setText(f"Plan Time: {active_robot.last_plan_time_ms:.1f} ms")
+                self.lbl_visited_nodes.setText(
+                    f"Visited Nodes: {active_robot.last_visited_nodes}"
+                )
+                self.lbl_distance.setText(f"Distance: {active_robot.total_distance:.2f} m")
+            else:
+                self.btn_toggle_manual.setEnabled(False)
+                self.btn_toggle_manual.setChecked(False)
+                self.btn_toggle_manual.setText("Chế độ: Auto")
+                self.combo_planner.setEnabled(False)
+                self.lbl_robot_state.setText(f"State: - | Tray: 0/{ROBOT_TRAY_CAPACITY}")
+                self.lbl_plan_time.setText("Plan Time: 0.0 ms")
+                self.lbl_visited_nodes.setText("Visited Nodes: 0")
+                self.lbl_distance.setText("Distance: 0.00 m")
+
+            orders = scheduler.active_orders()
+            self.table_orders.setRowCount(len(orders))
+            for row, order in enumerate(orders):
+                self.table_orders.setItem(row, 0, QTableWidgetItem(f"Bàn {order.table_id}"))
+                self.table_orders.setItem(row, 1, QTableWidgetItem(order.dish_name))
+                self.table_orders.setItem(row, 2, QTableWidgetItem(order.ui_status_text()))
+                self.table_orders.setItem(
+                    row, 3, QTableWidgetItem(order.assigned_robot_id or "-")
+                )
+
+            self.chk_auto_customer_flow.setChecked(scheduler.auto_customer_flow)
+            self.chk_auto_random_order.setChecked(scheduler.auto_random_order)
+
+            interval_val = max(2, min(21, int(round(scheduler.auto_order_interval))))
+            self.slider_order_interval.setValue(interval_val)
+            self.lbl_order_interval.setText(f"Chu kỳ: {interval_val}s")
+
+            roaming_count = max(0, min(15, len(scheduler.roaming_people)))
+            self.slider_roaming_people.setValue(roaming_count)
+            self.lbl_roaming_people.setText(f"Roaming People: {roaming_count}")
+
+            self.btn_start.setEnabled(scheduler.is_paused)
+            self.btn_pause.setEnabled(not scheduler.is_paused)
+            status_text = "Paused" if scheduler.is_paused else "Running"
+            self.lbl_sim_time.setText(f"Sim Time: {scheduler.sim_time:.1f}s | {status_text}")
+
+            return resolved_id
+        finally:
+            self._syncing = False
