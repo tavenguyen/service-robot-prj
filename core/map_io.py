@@ -5,17 +5,20 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
+from core.map_validator import (
+    ValidationIssue as ValidationIssue,
+)
+from core.map_validator import (
+    validate_map as validate_map,
+)
 from core.models import (
     DEFAULT_CHAIR_RADIUS,
     DEFAULT_MAP_HEIGHT,
     DEFAULT_MAP_WIDTH,
     DEFAULT_RESOLUTION,
-    INFLATION_RADIUS,
-    MAX_SERVICE_DISTANCE,
     PARKING_SLOT_SPACING,
     Chair,
     KitchenZone,
@@ -30,15 +33,6 @@ from core.models import (
 
 class MapFormatError(ValueError):
     """Raised when a restaurant map JSON payload has an invalid schema or value."""
-
-
-@dataclass(frozen=True, slots=True)
-class ValidationIssue:
-    """Single map validation finding."""
-
-    severity: Literal["ERROR", "WARNING"]
-    message: str
-    target: str = ""
 
 
 def _round3(value: float) -> float:
@@ -88,33 +82,6 @@ def _as_list(mapping: Mapping[str, Any], key: str, context: str) -> list[Any]:
     if not isinstance(val, list):
         raise MapFormatError(f"Field '{key}' in {context} must be a list, got {type(val).__name__}")
     return val
-
-
-def _boxes_overlap(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
-) -> bool:
-    """Return True if two axis-aligned boxes (min_x, min_y, max_x, max_y) overlap strictly."""
-    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
-
-
-def _point_in_inflated_obstacles(
-    px: float,
-    py: float,
-    rmap: RestaurantMap,
-    pad: float = INFLATION_RADIUS,
-) -> str | None:
-    """Return the first obstacle label containing (px, py) within pad, or None."""
-    for idx, wall in enumerate(rmap.walls):
-        if wall.contains_point(px, py, pad=pad):
-            return f"wall[{idx}]"
-    for table in rmap.tables:
-        if table.contains_point(px, py, pad=pad):
-            return f"table:{table.id}"
-        for c_idx, chair in enumerate(table.chairs):
-            if chair.contains_point(px, py, pad=pad):
-                return f"table:{table.id}.chair[{c_idx}]"
-    return None
 
 
 def compute_parking_slots(
@@ -411,168 +378,6 @@ def load_map(path: Path | str) -> RestaurantMap:
     if not isinstance(data, Mapping):
         raise MapFormatError(f"Top-level JSON in {source} must be an object")
     return map_from_dict(data)
-
-
-def validate_map(rmap: RestaurantMap) -> list[ValidationIssue]:
-    """Validate a RestaurantMap and return all ERROR and WARNING issues."""
-    issues: list[ValidationIssue] = []
-
-    pz = rmap.kitchen.parking_zone
-    if pz is None:
-        issues.append(
-            ValidationIssue("ERROR", "Kitchen parking_zone is missing.", "kitchen.parking_zone")
-        )
-    else:
-        slots = compute_parking_slots(pz, PARKING_SLOT_SPACING, rmap.kitchen.pickup_waypoints)
-        if not slots:
-            issues.append(
-                ValidationIssue(
-                    "ERROR",
-                    "Kitchen parking_zone yields 0 parking slots (N_max == 0).",
-                    "kitchen.parking_zone",
-                )
-            )
-        pz_bounds = pz.bounds
-        if (
-            pz_bounds[0] < 0.0
-            or pz_bounds[1] < 0.0
-            or pz_bounds[2] > rmap.width
-            or pz_bounds[3] > rmap.height
-        ):
-            issues.append(
-                ValidationIssue("WARNING", "Parking zone extends outside map bounds.", "kitchen.parking_zone")
-            )
-        for idx, wall in enumerate(rmap.walls):
-            if _boxes_overlap(pz_bounds, wall.bounds):
-                issues.append(
-                    ValidationIssue(
-                        "WARNING",
-                        f"Parking zone overlaps wall[{idx}].",
-                        "kitchen.parking_zone",
-                    )
-                )
-        for table in rmap.tables:
-            if _boxes_overlap(pz_bounds, table.bounds):
-                issues.append(
-                    ValidationIssue(
-                        "WARNING",
-                        f"Parking zone overlaps table {table.id}.",
-                        "kitchen.parking_zone",
-                    )
-                )
-
-    if not rmap.kitchen.pickup_waypoints:
-        issues.append(
-            ValidationIssue(
-                "ERROR",
-                "At least one kitchen pickup_waypoint is required.",
-                "kitchen.pickup_waypoints",
-            )
-        )
-
-    seen_pickup_ids: set[str] = set()
-    for wp in rmap.kitchen.pickup_waypoints:
-        target = f"pickup:{wp.id}"
-        if wp.id in seen_pickup_ids:
-            issues.append(
-                ValidationIssue("ERROR", f"Duplicate pickup_waypoint id '{wp.id}'.", target)
-            )
-        seen_pickup_ids.add(wp.id)
-
-        if not (0.0 <= wp.x <= rmap.width and 0.0 <= wp.y <= rmap.height):
-            issues.append(
-                ValidationIssue(
-                    "WARNING",
-                    f"Pickup waypoint '{wp.id}' is outside map bounds.",
-                    target,
-                )
-            )
-        blocker = _point_in_inflated_obstacles(wp.x, wp.y, rmap)
-        if blocker is not None:
-            issues.append(
-                ValidationIssue(
-                    "WARNING",
-                    f"Pickup waypoint '{wp.id}' lies inside obstacle/inflated zone ({blocker}).",
-                    target,
-                )
-            )
-
-    for idx, wall in enumerate(rmap.walls):
-        x0, y0, x1, y1 = wall.bounds
-        if x0 < 0.0 or y0 < 0.0 or x1 > rmap.width or y1 > rmap.height:
-            issues.append(
-                ValidationIssue(
-                    "WARNING",
-                    f"wall[{idx}] extends outside map bounds.",
-                    f"wall[{idx}]",
-                )
-            )
-
-    if not rmap.tables:
-        issues.append(ValidationIssue("WARNING", "Map contains no tables.", "tables"))
-
-    seen_table_ids: set[int] = set()
-    for table in rmap.tables:
-        target = f"table:{table.id}"
-        if table.id in seen_table_ids:
-            issues.append(ValidationIssue("ERROR", f"Duplicate table id {table.id}.", target))
-        seen_table_ids.add(table.id)
-
-        tx0, ty0, tx1, ty1 = table.bounds
-        if tx0 < 0.0 or ty0 < 0.0 or tx1 > rmap.width or ty1 > rmap.height:
-            issues.append(
-                ValidationIssue("WARNING", f"Table {table.id} extends outside map bounds.", target)
-            )
-
-        for c_idx, chair in enumerate(table.chairs):
-            if (
-                chair.x - chair.r < 0.0
-                or chair.y - chair.r < 0.0
-                or chair.x + chair.r > rmap.width
-                or chair.y + chair.r > rmap.height
-            ):
-                issues.append(
-                    ValidationIssue(
-                        "WARNING",
-                        f"Table {table.id} chair[{c_idx}] extends outside map bounds.",
-                        f"{target}.chair[{c_idx}]",
-                    )
-                )
-
-        sw = table.service_waypoint
-        if not (0.0 <= sw.x <= rmap.width and 0.0 <= sw.y <= rmap.height):
-            issues.append(
-                ValidationIssue(
-                    "WARNING",
-                    f"Table {table.id} service_waypoint is outside map bounds.",
-                    f"{target}.service_waypoint",
-                )
-            )
-
-        dist = math.hypot(sw.x - table.x, sw.y - table.y)
-        if dist > MAX_SERVICE_DISTANCE + 1e-9:
-            issues.append(
-                ValidationIssue(
-                    "WARNING",
-                    (
-                        f"Table {table.id} service_waypoint distance ({dist:.2f}m) "
-                        f"exceeds MAX_SERVICE_DISTANCE ({MAX_SERVICE_DISTANCE:.2f}m)."
-                    ),
-                    f"{target}.service_waypoint",
-                )
-            )
-
-        blocker = _point_in_inflated_obstacles(sw.x, sw.y, rmap)
-        if blocker is not None:
-            issues.append(
-                ValidationIssue(
-                    "WARNING",
-                    f"Table {table.id} service_waypoint lies inside obstacle/inflated zone ({blocker}).",
-                    f"{target}.service_waypoint",
-                )
-            )
-
-    return issues
 
 
 def create_perimeter_walls(

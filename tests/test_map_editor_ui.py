@@ -13,6 +13,7 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication
 
 from core.map_io import validate_map
+from core.models import Wall
 from map_editor import MapEditorWindow
 from ui.map_editor_canvas import EditorTool, SelectionRef
 
@@ -187,5 +188,66 @@ def test_export_and_load_roundtrip(qapp: QApplication, tmp_path: Path) -> None:
             assert reloaded.rmap.kitchen.pickup_waypoints[-1].id == "P3"
         finally:
             reloaded.close()
+    finally:
+        window.close()
+
+
+def test_readiness_checklist_and_badge_on_default_map(qapp: QApplication) -> None:
+    window = MapEditorWindow(Path("config/default_map.json"))
+    try:
+        assert "READY FOR SIMULATION" in window.lbl_readiness_badge.text()
+        assert window.chk_reachability.isChecked() is False
+        assert window._last_audit is not None
+        status_by_key = {c.key: c.status for c in window._last_audit.checklist}
+        assert set(status_by_key) == {"perimeter", "parking", "pickup", "tables", "reachability"}
+        assert all(status == "PASS" for status in status_by_key.values())
+    finally:
+        window.close()
+
+
+def test_blocking_kitchen_door_updates_checklist_and_click_to_focus(qapp: QApplication) -> None:
+    window = MapEditorWindow(Path("config/default_map.json"))
+    try:
+        window.rmap.walls.append(Wall(5.3, 10.1, 0.4, 2.8))
+        window._refresh_all()
+
+        assert "NOT READY" in window.lbl_readiness_badge.text()
+        assert window._last_audit is not None
+        status_by_key = {c.key: c.status for c in window._last_audit.checklist}
+        assert status_by_key["reachability"] == "FAIL"
+
+        error_items = [
+            window.validation_list.item(i)
+            for i in range(window.validation_list.count())
+            if "[ERROR]" in window.validation_list.item(i).text()
+        ]
+        assert len(error_items) > 0
+
+        unreachable_item = next(
+            (
+                item
+                for item in error_items
+                if (issue := item.data(Qt.UserRole)) is not None
+                and issue.code == "UNREACHABLE_TABLE"
+            ),
+            None,
+        )
+        assert unreachable_item is not None
+        window.validation_list.itemClicked.emit(unreachable_item)
+        assert window.canvas.selected is not None
+        assert window.canvas.selected.kind == "service_waypoint"
+    finally:
+        window.close()
+
+
+def test_reachability_overlay_render_and_filter(qapp: QApplication) -> None:
+    window = MapEditorWindow(Path("config/default_map.json"))
+    try:
+        window.chk_reachability.setChecked(True)
+        err_idx = window.combo_issue_filter.findData("errors")
+        assert err_idx >= 0
+        window.combo_issue_filter.setCurrentIndex(err_idx)
+        pixmap = window.canvas.grab()
+        assert not pixmap.isNull()
     finally:
         window.close()

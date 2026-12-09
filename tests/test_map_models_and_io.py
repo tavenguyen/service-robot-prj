@@ -276,7 +276,11 @@ def test_validate_map_errors_and_warnings() -> None:
         tables=[warn_table],
     )
     warn_issues = validate_map(warn_map)
-    assert all(i.severity == "WARNING" for i in warn_issues)
+    # P1 lies in inflated wall[0] -> ERROR (PICKUP_IN_OBSTACLE); all other issues are WARNING
+    pickup_errors = [i for i in warn_issues if i.severity == "ERROR"]
+    assert len(pickup_errors) == 1
+    assert pickup_errors[0].code == "PICKUP_IN_OBSTACLE"
+    assert "inflated zone" in pickup_errors[0].message
     messages = "\n".join(i.message for i in warn_issues)
     assert "Parking zone overlaps wall[0]" in messages
     assert "outside map bounds" in messages

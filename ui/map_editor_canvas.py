@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
+import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QImage,
     QKeyEvent,
     QMouseEvent,
     QPainter,
@@ -23,6 +26,7 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import QWidget
 
 from core.map_io import build_table_preset, compute_parking_slots
+from core.map_validator import MapAuditReport
 from core.models import (
     INFLATION_RADIUS,
     MAX_SERVICE_DISTANCE,
@@ -101,6 +105,8 @@ class MapEditorCanvas(QWidget):
         self._tool: EditorTool = EditorTool.SELECT
         self._snap_enabled: bool = True
         self._show_inflation: bool = False
+        self._show_reachability: bool = False
+        self._audit_report: MapAuditReport | None = None
         self._selected: SelectionRef | None = None
 
         # Table preset parameters
@@ -135,6 +141,7 @@ class MapEditorCanvas(QWidget):
         """Replace the active RestaurantMap and refresh canvas geometry."""
         self._cancel_drag()
         self._rmap = rmap
+        self._audit_report = None
         self._transform.map_width = rmap.width
         self._transform.map_height = rmap.height
         self._update_canvas_size()
@@ -156,6 +163,49 @@ class MapEditorCanvas(QWidget):
         """Toggle rendering of the 0.30m obstacle inflation halo layer."""
         self._show_inflation = bool(enabled)
         self.update()
+
+    def set_audit_report(self, report: MapAuditReport | None) -> None:
+        """Store a MapAuditReport for visual overlays and schedule a repaint."""
+        self._audit_report = report
+        self.update()
+
+    def set_show_reachability(self, enabled: bool) -> None:
+        """Toggle rendering of the grid reachability overlay."""
+        self._show_reachability = bool(enabled)
+        self.update()
+
+    def select_by_target(self, target: str) -> SelectionRef | None:
+        """Resolve a validator target string to a SelectionRef, select it, and return it."""
+        ref: SelectionRef | None = None
+        if target == "kitchen.parking_zone":
+            if self._rmap.kitchen.parking_zone is not None:
+                ref = SelectionRef("parking_zone", 0)
+        elif m := re.fullmatch(r"wall\[(\d+)\]", target):
+            idx = int(m.group(1))
+            if 0 <= idx < len(self._rmap.walls):
+                ref = SelectionRef("wall", idx)
+        elif target.startswith("pickup:"):
+            wp_id = target[len("pickup:") :]
+            for idx, wp in enumerate(self._rmap.kitchen.pickup_waypoints):
+                if wp.id == wp_id:
+                    ref = SelectionRef("pickup_waypoint", idx)
+                    break
+        elif m := re.fullmatch(r"table:(\d+)\.service_waypoint", target):
+            tid = int(m.group(1))
+            for idx, table in enumerate(self._rmap.tables):
+                if table.id == tid:
+                    ref = SelectionRef("service_waypoint", idx)
+                    break
+        elif m := re.fullmatch(r"table:(\d+)(?:\.chair\[\d+\])?", target):
+            tid = int(m.group(1))
+            for idx, table in enumerate(self._rmap.tables):
+                if table.id == tid:
+                    ref = SelectionRef("table", idx)
+                    break
+
+        if ref is not None:
+            self.select(ref)
+        return ref
 
     def set_table_preset(
         self,
@@ -614,13 +664,18 @@ class MapEditorCanvas(QWidget):
 
         self._draw_grid_and_axes(painter, floor_rect)
 
+        if self._show_reachability and self._audit_report is not None:
+            self._draw_reachability_overlay(painter, floor_rect)
+
         if self._show_inflation:
             self._draw_inflation_layer(painter)
 
+        severities = self._build_target_severities()
         self._draw_parking_zone(painter)
-        self._draw_walls(painter)
-        self._draw_tables(painter)
-        self._draw_pickup_waypoints(painter)
+        self._draw_walls(painter, severities)
+        self._draw_tables(painter, severities)
+        self._draw_pickup_waypoints(painter, severities)
+        self._draw_too_close_connectors(painter)
         self._draw_rubber_band(painter)
         self._draw_table_ghost(painter)
 
@@ -719,6 +774,40 @@ class MapEditorCanvas(QWidget):
         painter.drawLine(y_tip, QPointF(y_tip.x() - 4.0, y_tip.y() + 6.0))
         painter.drawLine(y_tip, QPointF(y_tip.x() + 4.0, y_tip.y() + 6.0))
 
+    def _build_target_severities(self) -> dict[str, Literal["ERROR", "WARNING"]]:
+        if self._audit_report is None:
+            return {}
+        severities: dict[str, Literal["ERROR", "WARNING"]] = {}
+        for issue in self._audit_report.issues:
+            if not issue.target:
+                continue
+            prev = severities.get(issue.target)
+            if prev == "ERROR":
+                continue
+            if issue.severity == "ERROR" or prev is None:
+                severities[issue.target] = issue.severity
+        return severities
+
+    def _draw_reachability_overlay(self, painter: QPainter, floor_rect: QRectF) -> None:
+        assert self._audit_report is not None
+        mask = self._audit_report.reachable_mask
+        if mask.ndim != 2 or mask.size == 0:
+            return
+        rows, cols = mask.shape
+        # Flip vertically so row 0 (world y=0..res) maps to the bottom of the Qt image
+        flipped = np.flipud(mask)
+        argb = np.zeros((rows, cols), dtype=np.uint32)
+        argb[flipped] = np.uint32((48 << 24) | (38 << 16) | (166 << 8) | 154)
+        argb_contig = np.ascontiguousarray(argb)
+        img = QImage(
+            argb_contig.data,
+            cols,
+            rows,
+            cols * 4,
+            QImage.Format_ARGB32,
+        ).copy()
+        painter.drawImage(floor_rect, img)
+
     def _draw_inflation_layer(self, painter: QPainter) -> None:
         pad = INFLATION_RADIUS
         scale = self._transform.scale
@@ -758,7 +847,12 @@ class MapEditorCanvas(QWidget):
         slots = compute_parking_slots(
             pz, PARKING_SLOT_SPACING, self._rmap.kitchen.pickup_waypoints
         )
-        self._draw_parking_slots(painter, slots)
+        blocked_slots = (
+            self._audit_report.blocked_parking_slots
+            if self._audit_report is not None
+            else None
+        )
+        self._draw_parking_slots(painter, slots, blocked_slots=blocked_slots)
 
         painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
         painter.setPen(QColor("#0D47A1"))
@@ -769,39 +863,81 @@ class MapEditorCanvas(QWidget):
             f"PARKING ZONE (N_max = {len(slots)})",
         )
 
-    def _draw_parking_slots(self, painter: QPainter, slots: list[Point2D]) -> None:
+    def _draw_parking_slots(
+        self,
+        painter: QPainter,
+        slots: list[Point2D],
+        blocked_slots: list[Point2D] | None = None,
+    ) -> None:
         r_px = ROBOT_RADIUS * self._transform.scale
         slot_pen = QPen(QColor("#1976D2"), 1.2, Qt.DashLine)
+        blocked_pen = QPen(QColor("#D32F2F"), 1.4, Qt.DashLine)
+        cross_pen = QPen(QColor("#D32F2F"), 1.6)
+        cross_d = r_px * 0.55
         painter.setFont(QFont("Segoe UI", 7, QFont.Bold))
         for idx, pt in enumerate(slots, start=1):
             center = self._transform.world_to_screen(pt.x, pt.y)
-            painter.setPen(slot_pen)
-            painter.setBrush(QBrush(QColor(33, 150, 243, 28)))
-            painter.drawEllipse(center, r_px, r_px)
-            painter.setPen(QColor("#0D47A1"))
-            painter.drawText(
-                QRectF(center.x() - r_px, center.y() - r_px, 2.0 * r_px, 2.0 * r_px),
-                Qt.AlignCenter,
-                str(idx),
+            is_blocked = blocked_slots is not None and any(
+                math.isclose(pt.x, b.x, abs_tol=1e-6)
+                and math.isclose(pt.y, b.y, abs_tol=1e-6)
+                for b in blocked_slots
             )
+            if is_blocked:
+                painter.setPen(blocked_pen)
+                painter.setBrush(QBrush(QColor(211, 47, 47, 36)))
+                painter.drawEllipse(center, r_px, r_px)
+                painter.setPen(cross_pen)
+                painter.drawLine(
+                    QPointF(center.x() - cross_d, center.y() - cross_d),
+                    QPointF(center.x() + cross_d, center.y() + cross_d),
+                )
+                painter.drawLine(
+                    QPointF(center.x() - cross_d, center.y() + cross_d),
+                    QPointF(center.x() + cross_d, center.y() - cross_d),
+                )
+            else:
+                painter.setPen(slot_pen)
+                painter.setBrush(QBrush(QColor(33, 150, 243, 28)))
+                painter.drawEllipse(center, r_px, r_px)
+                painter.setPen(QColor("#0D47A1"))
+                painter.drawText(
+                    QRectF(center.x() - r_px, center.y() - r_px, 2.0 * r_px, 2.0 * r_px),
+                    Qt.AlignCenter,
+                    str(idx),
+                )
 
-    def _draw_walls(self, painter: QPainter) -> None:
+    def _draw_walls(
+        self,
+        painter: QPainter,
+        severities: dict[str, Literal["ERROR", "WARNING"]],
+    ) -> None:
         for idx, wall in enumerate(self._rmap.walls):
             is_sel = self._selected == SelectionRef("wall", idx)
             rect = self._transform.world_rect_to_screen(wall.x, wall.y, wall.w, wall.h)
             painter.setBrush(QBrush(QColor("#455A64")))
+            sev = severities.get(f"wall[{idx}]")
             if is_sel:
                 painter.setPen(QPen(QColor("#FF9800"), 2.5))
+            elif sev == "ERROR":
+                painter.setPen(QPen(QColor("#D32F2F"), 2.4))
+            elif sev == "WARNING":
+                painter.setPen(QPen(QColor("#FFA000"), 2.0, Qt.DashLine))
             else:
                 painter.setPen(QPen(QColor("#263238"), 1.2))
             painter.drawRect(rect)
 
-    def _draw_tables(self, painter: QPainter) -> None:
+    def _draw_tables(
+        self,
+        painter: QPainter,
+        severities: dict[str, Literal["ERROR", "WARNING"]],
+    ) -> None:
         scale = self._transform.scale
         for idx, table in enumerate(self._rmap.tables):
             t_sel = self._selected == SelectionRef("table", idx)
             sw_sel = self._selected == SelectionRef("service_waypoint", idx)
-            self._draw_single_table(painter, table, scale, t_sel, sw_sel)
+            t_sev = severities.get(f"table:{table.id}")
+            sw_sev = severities.get(f"table:{table.id}.service_waypoint")
+            self._draw_single_table(painter, table, scale, t_sel, sw_sel, t_sev, sw_sev)
 
     def _draw_single_table(
         self,
@@ -810,6 +946,8 @@ class MapEditorCanvas(QWidget):
         scale: float,
         table_selected: bool,
         sw_selected: bool,
+        table_severity: Literal["ERROR", "WARNING"] | None = None,
+        sw_severity: Literal["ERROR", "WARNING"] | None = None,
     ) -> None:
         t_center = self._transform.world_to_screen(table.x, table.y)
 
@@ -835,6 +973,10 @@ class MapEditorCanvas(QWidget):
         painter.setBrush(QBrush(QColor("#D7A86E")))
         if table_selected:
             painter.setPen(QPen(QColor("#1E88E5"), 2.5))
+        elif table_severity == "ERROR":
+            painter.setPen(QPen(QColor("#D32F2F"), 2.4))
+        elif table_severity == "WARNING":
+            painter.setPen(QPen(QColor("#FFA000"), 2.2, Qt.DashLine))
         else:
             painter.setPen(QPen(QColor("#795548"), 1.5))
         painter.drawRoundedRect(t_rect, 4.0, 4.0)
@@ -842,6 +984,9 @@ class MapEditorCanvas(QWidget):
         painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
         painter.setPen(QColor("#3E2723"))
         painter.drawText(t_rect, Qt.AlignCenter, f"T{table.id}")
+
+        if table_severity == "ERROR":
+            self._draw_error_badge(painter, QPointF(t_rect.right(), t_rect.top()))
 
         # Dashed line from table center to service_waypoint
         sw = table.service_waypoint
@@ -857,21 +1002,40 @@ class MapEditorCanvas(QWidget):
             or dist > MAX_SERVICE_DISTANCE + 1e-9
             or _is_point_in_inflated_obstacle(sw.x, sw.y, self._rmap)
         )
-        fill = QColor("#E53935") if invalid else QColor("#43A047")
-        outline = QColor("#1E88E5") if sw_selected else QColor("#1B5E20" if not invalid else "#B71C1C")
+        fill = QColor("#E53935") if (invalid or sw_severity == "ERROR") else QColor("#43A047")
+        outline = (
+            QColor("#1E88E5")
+            if sw_selected
+            else QColor("#B71C1C" if (invalid or sw_severity == "ERROR") else "#1B5E20")
+        )
         self._draw_diamond(painter, sw_pt, 7.0 if sw_selected else 6.0, fill, outline, 2.2 if sw_selected else 1.4)
 
-    def _draw_pickup_waypoints(self, painter: QPainter) -> None:
+        if sw_severity == "ERROR":
+            painter.setPen(QPen(QColor("#D32F2F"), 2.0))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(sw_pt, 10.0, 10.0)
+            self._draw_error_badge(painter, QPointF(sw_pt.x() + 8.0, sw_pt.y() - 8.0), radius=5.5)
+        elif sw_severity == "WARNING":
+            painter.setPen(QPen(QColor("#FFA000"), 1.8, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(sw_pt, 10.0, 10.0)
+
+    def _draw_pickup_waypoints(
+        self,
+        painter: QPainter,
+        severities: dict[str, Literal["ERROR", "WARNING"]],
+    ) -> None:
         painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
         for idx, wp in enumerate(self._rmap.kitchen.pickup_waypoints):
             is_sel = self._selected == SelectionRef("pickup_waypoint", idx)
             pt = self._transform.world_to_screen(wp.x, wp.y)
             in_inflation = _is_point_in_inflated_obstacle(wp.x, wp.y, self._rmap)
+            sev = severities.get(f"pickup:{wp.id}")
 
             fill = QColor("#FB8C00")
             if is_sel:
                 outline = QColor("#1E88E5")
-            elif in_inflation:
+            elif in_inflation or sev == "ERROR":
                 outline = QColor("#D32F2F")
             else:
                 outline = QColor("#E65100")
@@ -882,14 +1046,67 @@ class MapEditorCanvas(QWidget):
                 8.0 if is_sel else 7.0,
                 fill,
                 outline,
-                2.5 if (is_sel or in_inflation) else 1.5,
+                2.5 if (is_sel or in_inflation or sev == "ERROR") else 1.5,
             )
-            painter.setPen(QColor("#BF360C") if not in_inflation else QColor("#B71C1C"))
+
+            if sev == "ERROR":
+                painter.setPen(QPen(QColor("#D32F2F"), 2.0))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(pt, 11.0, 11.0)
+                self._draw_error_badge(painter, QPointF(pt.x() + 9.0, pt.y() - 9.0), radius=5.5)
+            elif sev == "WARNING":
+                painter.setPen(QPen(QColor("#FFA000"), 1.8, Qt.DashLine))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(pt, 11.0, 11.0)
+
+            painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
+            painter.setPen(QColor("#BF360C") if not (in_inflation or sev == "ERROR") else QColor("#B71C1C"))
             painter.drawText(
                 QRectF(pt.x() + 9.0, pt.y() - 9.0, 48.0, 18.0),
                 Qt.AlignLeft | Qt.AlignVCenter,
                 wp.id,
             )
+
+    def _draw_too_close_connectors(self, painter: QPainter) -> None:
+        if self._audit_report is None:
+            return
+        line_pen = QPen(QColor("#F57C00"), 1.8, Qt.DashLine)
+        label_font = QFont("Segoe UI", 7, QFont.Bold)
+        for issue in self._audit_report.issues:
+            if issue.location is None or issue.secondary_location is None:
+                continue
+            loc1, loc2 = issue.location, issue.secondary_location
+            p1 = self._transform.world_to_screen(loc1.x, loc1.y)
+            p2 = self._transform.world_to_screen(loc2.x, loc2.y)
+            painter.setPen(line_pen)
+            painter.drawLine(p1, p2)
+
+            dist = math.hypot(loc2.x - loc1.x, loc2.y - loc1.y)
+            mid = QPointF((p1.x() + p2.x()) * 0.5, (p1.y() + p2.y()) * 0.5)
+            lbl_rect = QRectF(mid.x() - 20.0, mid.y() - 9.0, 40.0, 18.0)
+            painter.setBrush(QBrush(QColor(255, 243, 224, 235)))
+            painter.setPen(QPen(QColor("#F57C00"), 1.0))
+            painter.drawRoundedRect(lbl_rect, 3.0, 3.0)
+            painter.setFont(label_font)
+            painter.setPen(QColor("#E65100"))
+            painter.drawText(lbl_rect, Qt.AlignCenter, f"{dist:.2f}m")
+
+    @staticmethod
+    def _draw_error_badge(
+        painter: QPainter,
+        center: QPointF,
+        radius: float = 6.5,
+    ) -> None:
+        painter.setBrush(QBrush(QColor("#D32F2F")))
+        painter.setPen(QPen(QColor("#FFFFFF"), 1.2))
+        painter.drawEllipse(center, radius, radius)
+        painter.setFont(QFont("Segoe UI", max(6, int(round(radius * 1.15))), QFont.Bold))
+        painter.setPen(QColor("#FFFFFF"))
+        painter.drawText(
+            QRectF(center.x() - radius, center.y() - radius, 2.0 * radius, 2.0 * radius),
+            Qt.AlignCenter,
+            "!",
+        )
 
     @staticmethod
     def _draw_diamond(

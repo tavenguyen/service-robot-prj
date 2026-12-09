@@ -2,7 +2,6 @@
 
 from core.map_io import (
     MapFormatError,
-    ValidationIssue,
     build_table_preset,
     compute_parking_slots,
     create_default_map,
@@ -11,6 +10,12 @@ from core.map_io import (
     map_from_dict,
     map_to_dict,
     save_map,
+)
+from core.map_validator import (
+    MapAuditReport,
+    ReadinessCheck,
+    ValidationIssue,
+    audit_map,
     validate_map,
 )
 from core.models import (
@@ -43,14 +48,17 @@ __all__ = [
     "ROBOT_RADIUS",
     "Chair",
     "KitchenZone",
+    "MapAuditReport",
     "MapFormatError",
     "ParkingZone",
     "PickupWaypoint",
     "Point2D",
+    "ReadinessCheck",
     "RestaurantMap",
     "Table",
     "ValidationIssue",
     "Wall",
+    "audit_map",
     "build_table_preset",
     "compute_parking_slots",
     "create_default_map",

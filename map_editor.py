@@ -40,8 +40,8 @@ from core.map_io import (
     create_perimeter_walls,
     load_map,
     save_map,
-    validate_map,
 )
+from core.map_validator import MapAuditReport, ValidationIssue, audit_map
 from core.models import (
     PARKING_SLOT_SPACING,
     ParkingZone,
@@ -73,6 +73,7 @@ class MapEditorWindow(QMainWindow):
         self._redo_stack: list[RestaurantMap] = []
         self._updating_inspector: bool = False
         self._current_tool: EditorTool = EditorTool.SELECT
+        self._last_audit: MapAuditReport | None = None
 
         self.canvas = MapEditorCanvas(self._rmap, self)
 
@@ -185,6 +186,11 @@ class MapEditorWindow(QMainWindow):
         self.chk_inflation.setChecked(False)
         self.chk_inflation.toggled.connect(self.canvas.set_show_inflation)
         toolbar.addWidget(self.chk_inflation)
+
+        self.chk_reachability = QCheckBox("Show Reachability", self)
+        self.chk_reachability.setChecked(False)
+        self.chk_reachability.toggled.connect(self.canvas.set_show_reachability)
+        toolbar.addWidget(self.chk_reachability)
 
         self.btn_zoom_reset = QPushButton("Zoom Reset", self)
         self.btn_zoom_reset.clicked.connect(lambda: self.canvas.set_scale(DEFAULT_SCALE))
@@ -347,11 +353,36 @@ class MapEditorWindow(QMainWindow):
         inspector_layout.addWidget(self.inspector_stack)
         layout.addWidget(inspector_group)
 
-        # 3. Validation Panel
-        validation_group = QGroupBox("Validation", panel)
+        # 3. Map Readiness & Validation Panel
+        validation_group = QGroupBox("Map Readiness & Validation", panel)
         validation_layout = QVBoxLayout(validation_group)
+        validation_layout.setSpacing(4)
+
+        self.lbl_readiness_badge = QLabel(validation_group)
+        self.lbl_readiness_badge.setAlignment(Qt.AlignCenter)
+        self.lbl_readiness_badge.setWordWrap(True)
+        validation_layout.addWidget(self.lbl_readiness_badge)
+
+        self.checklist_labels: dict[str, QLabel] = {}
+        for key in ("perimeter", "parking", "pickup", "tables", "reachability"):
+            lbl = QLabel(validation_group)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("QLabel { font-size: 11px; padding: 1px 2px; }")
+            self.checklist_labels[key] = lbl
+            validation_layout.addWidget(lbl)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Issues:", validation_group))
+        self.combo_issue_filter = QComboBox(validation_group)
+        self.combo_issue_filter.addItem("All Issues", "all")
+        self.combo_issue_filter.addItem("Errors Only", "errors")
+        self.combo_issue_filter.currentIndexChanged.connect(self._populate_validation_list)
+        filter_row.addWidget(self.combo_issue_filter, stretch=1)
+        validation_layout.addLayout(filter_row)
+
         self.validation_list = QListWidget(validation_group)
         self.validation_list.setWordWrap(True)
+        self.validation_list.itemClicked.connect(self._on_validation_item_clicked)
         validation_layout.addWidget(self.validation_list)
         layout.addWidget(validation_group, stretch=1)
 
@@ -587,15 +618,15 @@ class MapEditorWindow(QMainWindow):
             QMessageBox.critical(self, "Load Error", f"Failed to load map:\n{exc}")
 
     def _confirm_save_with_validation(self) -> bool:
-        issues = validate_map(self._rmap)
-        errors = [issue for issue in issues if issue.severity == "ERROR"]
-        if not errors:
+        report = self._last_audit if self._last_audit is not None else audit_map(self._rmap)
+        if report.error_count == 0:
             return True
+        errors = [issue for issue in report.issues if issue.severity == "ERROR"]
         msg = "\n".join(f"- {err.message}" for err in errors[:5])
         reply = QMessageBox.warning(
             self,
             "Validation Errors",
-            f"The map has {len(errors)} validation ERROR(s):\n{msg}\n\nSave anyway?",
+            f"The map has {report.error_count} validation ERROR(s):\n{msg}\n\nSave anyway?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -642,6 +673,11 @@ class MapEditorWindow(QMainWindow):
 
     def _on_live_parking_preview(self, slot_count: int) -> None:
         if slot_count >= 0:
+            self.lbl_parking_capacity.setStyleSheet(
+                "QLabel { background-color: #E3F2FD; color: #0D47A1; "
+                "font-weight: bold; font-size: 13px; padding: 6px; "
+                "border: 1px solid #90CAF9; border-radius: 4px; }"
+            )
             self.lbl_parking_capacity.setText(f"N_max = {slot_count} robots (preview)")
         else:
             self._update_parking_capacity_label()
@@ -657,12 +693,34 @@ class MapEditorWindow(QMainWindow):
         self.lbl_status_file.setText(f"File: {label}")
 
     def _update_parking_capacity_label(self) -> None:
-        slots = compute_parking_slots(
-            self._rmap.kitchen.parking_zone,
-            PARKING_SLOT_SPACING,
-            self._rmap.kitchen.pickup_waypoints,
+        if self._last_audit is not None:
+            usable = len(self._last_audit.usable_parking_slots)
+            blocked = len(self._last_audit.blocked_parking_slots)
+            total = usable + blocked
+            if blocked > 0:
+                self.lbl_parking_capacity.setStyleSheet(
+                    "QLabel { background-color: #FFF8E1; color: #E65100; "
+                    "font-weight: bold; font-size: 13px; padding: 6px; "
+                    "border: 1px solid #FFB74D; border-radius: 4px; }"
+                )
+                self.lbl_parking_capacity.setText(
+                    f"Parking Capacity: Usable {usable} / {total} robots"
+                )
+                return
+        else:
+            slots = compute_parking_slots(
+                self._rmap.kitchen.parking_zone,
+                PARKING_SLOT_SPACING,
+                self._rmap.kitchen.pickup_waypoints,
+            )
+            total = len(slots)
+
+        self.lbl_parking_capacity.setStyleSheet(
+            "QLabel { background-color: #E3F2FD; color: #0D47A1; "
+            "font-weight: bold; font-size: 13px; padding: 6px; "
+            "border: 1px solid #90CAF9; border-radius: 4px; }"
         )
-        self.lbl_parking_capacity.setText(f"N_max = {len(slots)} robots")
+        self.lbl_parking_capacity.setText(f"Parking Capacity: N_max = {total} robots")
 
     def _refresh_summary_and_validation(self) -> None:
         self.lbl_map_size.setText(
@@ -674,23 +732,92 @@ class MapEditorWindow(QMainWindow):
             f"Tables: {len(self._rmap.tables)} | "
             f"Pickup Waypoints: {len(self._rmap.kitchen.pickup_waypoints)}"
         )
-        self._update_parking_capacity_label()
 
+        self._last_audit = audit_map(self._rmap)
+        self.canvas.set_audit_report(self._last_audit)
+        self._update_parking_capacity_label()
+        self._update_readiness_panel(self._last_audit)
+        self._populate_validation_list()
+
+    def _update_readiness_panel(self, report: MapAuditReport) -> None:
+        err_cnt = report.error_count
+        warn_cnt = report.warning_count
+        if err_cnt == 0 and warn_cnt == 0:
+            self.lbl_readiness_badge.setText("READY FOR SIMULATION")
+            self.lbl_readiness_badge.setStyleSheet(
+                "QLabel { background-color: #E8F5E9; color: #1B5E20; "
+                "font-weight: bold; font-size: 12px; padding: 5px; "
+                "border: 1px solid #A5D6A7; border-radius: 4px; }"
+            )
+        elif err_cnt == 0:
+            self.lbl_readiness_badge.setText(f"READY WITH WARNINGS ({warn_cnt})")
+            self.lbl_readiness_badge.setStyleSheet(
+                "QLabel { background-color: #FFF8E1; color: #E65100; "
+                "font-weight: bold; font-size: 12px; padding: 5px; "
+                "border: 1px solid #FFE082; border-radius: 4px; }"
+            )
+        else:
+            self.lbl_readiness_badge.setText(
+                f"NOT READY — {err_cnt} ERROR(S), {warn_cnt} WARNING(S)"
+            )
+            self.lbl_readiness_badge.setStyleSheet(
+                "QLabel { background-color: #FFEBEE; color: #B71C1C; "
+                "font-weight: bold; font-size: 12px; padding: 5px; "
+                "border: 1px solid #EF9A9A; border-radius: 4px; }"
+            )
+
+        status_styles = {
+            "PASS": ("✅ PASS", "#1B5E20"),
+            "WARN": ("⚠️ WARN", "#E65100"),
+            "FAIL": ("❌ FAIL", "#B71C1C"),
+        }
+        for check in report.checklist:
+            lbl = self.checklist_labels.get(check.key)
+            if lbl is None:
+                continue
+            prefix, color = status_styles.get(check.status, ("•", "#333333"))
+            lbl.setText(f"{prefix} {check.label}: {check.detail}")
+            lbl.setStyleSheet(
+                f"QLabel {{ color: {color}; font-size: 11px; padding: 1px 2px; }}"
+            )
+
+    def _populate_validation_list(self) -> None:
         self.validation_list.clear()
-        issues = validate_map(self._rmap)
-        if not issues:
+        report = self._last_audit
+        if report is None:
+            return
+
+        if not report.issues:
             ok_item = QListWidgetItem("OK — Bản đồ hợp lệ cho mô phỏng")
             ok_item.setForeground(QColor("#2E7D32"))
             self.validation_list.addItem(ok_item)
             return
 
+        mode = str(self.combo_issue_filter.currentData())
+        issues = (
+            [i for i in report.issues if i.severity == "ERROR"]
+            if mode == "errors"
+            else report.issues
+        )
+
         for issue in issues:
-            item = QListWidgetItem(f"[{issue.severity}] {issue.message}")
+            text = f"[{issue.severity}] {issue.message}"
+            if issue.hint:
+                text += f"\n   ↳ {issue.hint}"
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, issue)
+            if issue.hint:
+                item.setToolTip(issue.hint)
             if issue.severity == "ERROR":
                 item.setForeground(QColor("#C62828"))
             else:
-                item.setForeground(QColor("#EF6C00"))
+                item.setForeground(QColor("#E65100"))
             self.validation_list.addItem(item)
+
+    def _on_validation_item_clicked(self, item: QListWidgetItem) -> None:
+        issue = item.data(Qt.UserRole)
+        if isinstance(issue, ValidationIssue) and issue.target:
+            self.canvas.select_by_target(issue.target)
 
     # ------------------------------------------------------------------
     # Inspector Synchronization & Editing
