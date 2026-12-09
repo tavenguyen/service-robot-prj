@@ -37,7 +37,7 @@ def _fast_dish(item_id: str = "fast", prep_time: float = 0.5) -> MenuItem:
 
 
 def _make_scheduler(*, seed: int = 42, lidar_noise: bool = False) -> TaskScheduler:
-    rmap = load_map("config/default_map.json")
+    rmap = load_map("config/maps/default_map.json")
     menu = load_menu("config/menu.json")
     return TaskScheduler(
         rmap,
@@ -406,3 +406,25 @@ def test_customer_flow_lifecycle_hybrid_trigger_pause_and_reset() -> None:
     assert r.total_distance == 0.0
     assert r.assigned_parking_slot is not None
     assert r.position.distance_to(r.assigned_parking_slot) <= WAYPOINT_ARRIVAL_RADIUS
+
+
+def test_crowded_parking_20_robots_exit_without_deadlock_on_vie_restaurant() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(11))
+    for _ in range(20):
+        assert sched.add_robot() is not None
+
+    # Place orders for 4 different tables so multiple robots must exit the crowded 35-slot parking zone.
+    orders = []
+    for tid in (18, 21, 16, 25):
+        orders.extend(sched.place_order(tid, [menu[0], menu[1]], spawn_customer_if_empty=False))
+
+    for _ in range(1800):
+        sched.step(SIM_DT)
+        if all(o.status == DishStatus.DELIVERED for o in orders):
+            break
+
+    assert all(o.status == DishStatus.DELIVERED for o in orders)
+    for r in sched.robots:
+        assert r.last_safety_brake is None or not r.last_safety_brake.emergency_stop

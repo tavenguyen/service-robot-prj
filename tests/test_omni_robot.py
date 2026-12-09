@@ -459,3 +459,36 @@ def test_hard_safety_brake_auto_static_wall_blocks_push_allows_retreat() -> None
     )
     assert not res_self.emergency_stop
     assert res_self.min_obstacle_distance == math.inf
+
+
+def test_hard_safety_brake_auto_robot_allows_separation_without_mutual_lock() -> None:
+    # Two robots within d_surface = 0.30m (<= 0.33m, > 0.25m): pushing closer is blocked,
+    # while moving away is allowed (no permanent mutual freeze in tight parking).
+    r1 = OmniRobot(id="R1", x=5.0, y=5.0, theta=0.0, state=RobotState.IDLE_IN_PARKING)
+    r2 = OmniRobot(id="R2", x=5.55, y=5.0, theta=0.0, state=RobotState.MOVING_TO_TABLE_ORDER)
+
+    res_push = apply_hard_safety_brake(
+        r1.x,
+        r1.y,
+        r1.theta,
+        0.5,
+        0.0,
+        0.0,
+        manual_mode=False,
+        dynamic_obstacles=[r2],
+    )
+    assert res_push.projected
+    assert res_push.vx_body <= 1e-6
+
+    res_escape = apply_hard_safety_brake(
+        r1.x,
+        r1.y,
+        r1.theta,
+        -0.5,
+        0.0,
+        0.0,
+        manual_mode=False,
+        dynamic_obstacles=[r2],
+    )
+    assert not res_escape.emergency_stop
+    assert res_escape.vx_body == pytest.approx(-0.5)

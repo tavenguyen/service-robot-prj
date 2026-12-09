@@ -305,6 +305,8 @@ def apply_hard_safety_brake(
     _require_non_negative_finite(safety_distance, "safety_distance")
 
     min_dyn_dist = math.inf
+    min_person_dist = math.inf
+    min_robot_dist = math.inf
     dyn_surface_points: list[tuple[float, float]] = []
 
     for obs in dynamic_obstacles:
@@ -315,6 +317,9 @@ def apply_hard_safety_brake(
             oy = float(obs.y)
             r_obs = float(obs.radius)
             center_dist = math.hypot(ox - robot_x, oy - robot_y)
+            d_surface = center_dist - r_obs
+            if d_surface < min_person_dist:
+                min_person_dist = d_surface
         else:
             ox = float(obs.x)
             oy = float(obs.y)
@@ -325,8 +330,10 @@ def apply_hard_safety_brake(
             if radius is None:
                 radius = obs.r
             r_obs = float(radius)
+            d_surface = center_dist - r_obs
+            if d_surface < min_robot_dist:
+                min_robot_dist = d_surface
 
-        d_surface = center_dist - r_obs
         if d_surface < min_dyn_dist:
             min_dyn_dist = d_surface
 
@@ -347,8 +354,17 @@ def apply_hard_safety_brake(
 
     min_obstacle_distance = min(min_dyn_dist, min_lidar_dist)
 
+    if dyn_surface_points:
+        dyn_arr = np.asarray(dyn_surface_points, dtype=np.float64)
+        combined_pts = (
+            np.vstack((active_lidar_pts, dyn_arr)) if active_lidar_pts.shape[0] > 0 else dyn_arr
+        )
+    else:
+        combined_pts = active_lidar_pts
+
     if not manual_mode:
-        if min_dyn_dist <= safety_distance:
+        # Unconditional emergency stop when a dynamic Person enters d_safe (0.33 m).
+        if min_person_dist <= safety_distance:
             return SafetyBrakeResult(
                 vx_body=0.0,
                 vy_body=0.0,
@@ -357,7 +373,7 @@ def apply_hard_safety_brake(
                 projected=False,
                 min_obstacle_distance=min_obstacle_distance,
             )
-        if active_lidar_pts.shape[0] == 0:
+        if combined_pts.shape[0] == 0:
             return SafetyBrakeResult(
                 vx_body=float(vx_body),
                 vy_body=float(vy_body),
@@ -372,9 +388,19 @@ def apply_hard_safety_brake(
             vy_w,
             robot_x,
             robot_y,
-            active_lidar_pts,
+            combined_pts,
             safety_distance=safety_distance,
         )
+        # If another robot is within body radius and cannot separate cleanly, full stop.
+        if min_robot_dist <= ROBOT_RADIUS and math.hypot(new_vx_w, new_vy_w) <= 1e-6:
+            return SafetyBrakeResult(
+                vx_body=0.0,
+                vy_body=0.0,
+                omega=0.0,
+                emergency_stop=True,
+                projected=True,
+                min_obstacle_distance=min_obstacle_distance,
+            )
         if projected:
             new_vx_b, new_vy_b = world_to_body_velocity(new_vx_w, new_vy_w, robot_theta)
         else:
@@ -388,14 +414,7 @@ def apply_hard_safety_brake(
             min_obstacle_distance=min_obstacle_distance,
         )
 
-    # Manual mode: combine active LiDAR hit points and dynamic obstacle surface points.
-    if dyn_surface_points:
-        dyn_arr = np.asarray(dyn_surface_points, dtype=np.float64)
-        combined_pts = (
-            np.vstack((active_lidar_pts, dyn_arr)) if active_lidar_pts.shape[0] > 0 else dyn_arr
-        )
-    else:
-        combined_pts = active_lidar_pts
+    # Manual mode: project out of combined static LiDAR hits and dynamic surface points.
 
     if combined_pts.shape[0] == 0:
         return SafetyBrakeResult(

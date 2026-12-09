@@ -246,14 +246,46 @@ class TaskScheduler:
         self.robots.remove(robot)
         return True
 
+    def _planning_grid_for(self, robot: OmniRobot) -> GlobalOccupancyGrid:
+        """Build a planning grid that also treats other stationary robots as obstacles."""
+        stationary_circles: list[tuple[float, float, float]] = []
+        for other in self.robots:
+            if other is robot:
+                continue
+            is_stationary = other.state in (
+                RobotState.IDLE_IN_PARKING,
+                RobotState.WAITING_PICKUP_SLOT,
+                RobotState.TAKING_ORDER,
+                RobotState.SERVING_FOOD,
+            )
+            if (
+                not is_stationary
+                and other.state == RobotState.AT_PICKUP_COUNTER
+                and other.assigned_pickup_id in self._pickups_by_id
+            ):
+                wp = self._pickups_by_id[other.assigned_pickup_id]
+                is_stationary = math.hypot(other.x - wp.x, other.y - wp.y) <= WAYPOINT_ARRIVAL_RADIUS
+            if is_stationary:
+                stationary_circles.append((other.x, other.y, other.radius + 0.08))
+        return self.global_grid.with_extra_circles(stationary_circles)
+
     def _plan_robot_to(self, robot: OmniRobot, target: Point2D) -> PlanResult:
+        aware_grid = self._planning_grid_for(robot)
         result = plan_path(
-            self.global_grid,
+            aware_grid,
             robot.position,
             target,
             robot.planner_type,
             snap_goal_to_free=True,
         )
+        if not result.success:
+            result = plan_path(
+                self.global_grid,
+                robot.position,
+                target,
+                robot.planner_type,
+                snap_goal_to_free=True,
+            )
         robot.global_path = list(result.path)
         robot.last_plan_time_ms = result.plan_time_ms
         robot.last_visited_nodes = result.visited_nodes
@@ -549,6 +581,26 @@ class TaskScheduler:
                 count += 1
         return count
 
+    def _select_unblocked_idle_robot(
+        self,
+        idle_robots: list[OmniRobot],
+        target: Point2D,
+    ) -> OmniRobot:
+        """Pick the closest idle robot that has a clear path around other parked robots."""
+        ordered = sorted(idle_robots, key=lambda r: r.position.distance_to(target))
+        for candidate in ordered:
+            aware_grid = self._planning_grid_for(candidate)
+            res = plan_path(
+                aware_grid,
+                candidate.position,
+                target,
+                candidate.planner_type,
+                snap_goal_to_free=True,
+            )
+            if res.success:
+                return candidate
+        return ordered[0]
+
     def _dispatch_idle_robots(self) -> None:
         idle_robots = [r for r in self.robots if r.state == RobotState.IDLE_IN_PARKING]
         if not idle_robots:
@@ -567,10 +619,7 @@ class TaskScheduler:
                 cy = sum(wp.y for wp in wps) / len(wps)
                 pickup_ref = Point2D(cx, cy)
                 while ready_count > enroute_capacity and idle_robots:
-                    robot = min(
-                        idle_robots,
-                        key=lambda r: r.position.distance_to(pickup_ref),
-                    )
+                    robot = self._select_unblocked_idle_robot(idle_robots, pickup_ref)
                     idle_robots.remove(robot)
                     self._acquire_pickup_or_wait(robot)
                     enroute_capacity += ROBOT_TRAY_CAPACITY - len(robot.tray)
@@ -595,7 +644,7 @@ class TaskScheduler:
                 break
             table = self._tables_by_id[tid]
             wp = table.service_waypoint
-            robot = min(idle_robots, key=lambda r: r.position.distance_to(wp))
+            robot = self._select_unblocked_idle_robot(idle_robots, wp)
             idle_robots.remove(robot)
 
             self._release_parking_slot(robot.id)

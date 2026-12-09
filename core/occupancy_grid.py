@@ -140,6 +140,42 @@ class GlobalOccupancyGrid:
         """Return a boolean copy/view of occupied cells (True where occupied)."""
         return self.grid.astype(bool)
 
+    def with_extra_circles(
+        self,
+        circles: Sequence[tuple[float, float, float]],
+    ) -> GlobalOccupancyGrid:
+        """Return a shallow clone with extra circular obstacles rasterized onto grid."""
+        clone = object.__new__(GlobalOccupancyGrid)
+        clone.width = self.width
+        clone.height = self.height
+        clone.resolution = self.resolution
+        clone.inflation_radius = self.inflation_radius
+        clone.cols = self.cols
+        clone.rows = self.rows
+        clone.raw_grid = self.raw_grid
+        clone.grid = self.grid.copy()
+
+        if not circles:
+            return clone
+
+        res = self.resolution
+        xs = (np.arange(self.cols, dtype=np.float64) + 0.5) * res
+        ys = (np.arange(self.rows, dtype=np.float64) + 0.5) * res
+        for cx, cy, eff_r in circles:
+            if eff_r <= 0.0:
+                continue
+            c0 = max(0, int(math.floor((cx - eff_r) / res)) - 1)
+            c1 = min(self.cols, int(math.ceil((cx + eff_r) / res)) + 1)
+            r0 = max(0, int(math.floor((cy - eff_r) / res)) - 1)
+            r1 = min(self.rows, int(math.ceil((cy + eff_r) / res)) + 1)
+            if c0 >= c1 or r0 >= r1:
+                continue
+            dx = xs[c0:c1][None, :] - cx
+            dy = ys[r0:r1][:, None] - cy
+            mask = (dx * dx + dy * dy) <= (eff_r * eff_r)
+            clone.grid[r0:r1, c0:c1][mask] = CELL_OCCUPIED
+        return clone
+
     def free_space_ratio(self) -> float:
         """Return the fraction of grid cells that are free in the inflated grid."""
         return float(np.mean(self.grid == CELL_FREE))
