@@ -21,7 +21,7 @@ flowchart LR
 | **Phase 0** | Khởi tạo & Dữ liệu chuẩn | `Done` (100%) | Hoàn thiện `config/menu.json` (26 món, 5 nhóm), `core/menu_io.py`, runtime models & enums trong `core/models.py` + **22/22 unit tests pass**. |
 | **Phase 1** | Trình thiết kế Bản đồ (`map_editor.py`) | `Done` (100%) | Hoàn thiện toàn bộ tính năng vẽ/validate/JSON + **34/34 unit tests pass**. |
 | **Phase 2** | Lưới, LiDAR & Quy hoạch Toàn cục | `Done` (100%) | Hoàn thiện `core/occupancy_grid.py`, `core/lidar.py`, `core/global_planners.py` + đồng bộ `map_validator.py` + **19/19 unit tests pass**. |
-| **Phase 3** | Động học, Omni-DWA & An toàn | `Not Started` | Chưa tạo `omni_robot.py`, `dwa_planner.py`. |
+| **Phase 3** | Động học, Omni-DWA & An toàn | `Done` (100%) | Hoàn thiện `core/omni_robot.py`, `core/dwa_planner.py`, `core/people_sim.py` + **41/41 unit tests pass** (tổng **116/116**). |
 | **Phase 4** | Điều phối Đa Robot & Nhà bếp | `Not Started` | Chưa tạo `task_scheduler.py`. |
 | **Phase 5** | Giao diện Mô phỏng Chính (`main_sim.py`) | `Not Started` | Chưa tạo `sim_canvas.py`, `order_dialog.py`, `control_panel.py`, `main_sim.py`. |
 | **Phase 6** | Kiểm thử, Benchmark & Báo cáo | `Not Started` | Chưa có tests lõi mô phỏng, số liệu benchmark và bài tutorial. |
@@ -59,15 +59,15 @@ flowchart LR
 
 ---
 
-### Phase 3: Động học, Omni-DWA & An toàn (`Not Started`)
+### Phase 3: Động học, Omni-DWA & An toàn (`Done`)
 * **Mục tiêu:** Điều khiển robot di chuyển mượt trong không gian liên tục, né vật cản động và chống va chạm tuyệt đối.
-* **Deliverables:** `core/omni_robot.py`, `core/dwa_planner.py`.
-* **Công việc chính:**
-  * Động học OmniRobot 3-DOF ($R = 0.25\text{m}$, $v_{\max} = 1.0\text{ m/s}$, $a_{\max} = 2.0\text{ m/s}^2$, $\omega_{\max} = 1.5\text{ rad/s}$) và chế độ Manual (`W/S/A/D/Q/E` theo Body Frame).
-  * `Omni-DWA` ($\Delta t = 0.05\text{s}$, $T_{\text{predict}} = 1.2\text{s}$), 4 thành phần hàm mục tiêu chuẩn hóa + Right-Hand Rule Bias + Dynamic Priority.
-  * `Hard Safety Brake` ($d_{\text{safe}} = 0.33\text{m}$): chiếu pháp tuyến ở Manual (trượt dọc, không đâm xuyên), phanh đứng ở Auto.
-  * Chuyển động Random Walk ($0.4 - 0.6\text{ m/s}$) cho `PEOPLE`.
-* **Done Criteria:** Hai robot đi ngược chiều trong hành lang tự né nhau không deadlock; Manual không thể đi xuyên tường/bàn; Auto dừng ngay khi `PEOPLE` vào vùng $d \le 0.33\text{m}$.
+* **Deliverables (đã xong):** [core/omni_robot.py](../core/omni_robot.py), [core/dwa_planner.py](../core/dwa_planner.py), [core/people_sim.py](../core/people_sim.py), `tests/test_omni_robot.py`, `tests/test_dwa_planner.py`, `tests/test_people_sim.py`.
+* **Công việc chính (đã hoàn thành):**
+  * Động học OmniRobot 3-DOF ($R = 0.25\text{m}$, $v_{\max} = 1.0\text{ m/s}$, $a_{\max} = 2.0\text{ m/s}^2$, $\omega_{\max} = 1.5\text{ rad/s}$, $\alpha_{\max} = 3.0\text{ rad/s}^2$) và chế độ Manual (`W/S/A/D/Q/E` theo Body Frame).
+  * `Omni-DWA` ($\Delta t = 0.05\text{s}$, $T_{\text{predict}} = 1.2\text{s}$ / 6 bước), 4 thành phần hàm mục tiêu chuẩn hóa + Right-Hand Rule Bias + Dynamic Priority (`DELIVERING_FOOD` > `MOVING_TO_TABLE_ORDER` > khác).
+  * `Hard Safety Brake` ($d_{\text{safe}} = 0.33\text{m}$): chiếu pháp tuyến lặp ở Manual (trượt dọc, không đâm xuyên), phanh đứng tức thời ở Auto khi vật cản động vào vùng $d \le 0.33\text{m}$ (chiếu pháp tuyến cho vật cản tĩnh).
+  * Chuyển động Random Walk ($0.4 - 0.6\text{ m/s}$) cho `Roaming People` và helper bám đường A* + social force nhẹ ($0.5 - 0.8\text{ m/s}$) cho luồng khách hàng (`ENTERING` / `EXITING`).
+* **Done Criteria:** Hai robot đi ngược chiều trong hành lang $2.0\text{m}$ tự né nhau không deadlock (`min_center_distance = 0.921m > 0.50m`); Manual không thể đi xuyên tường/bàn; Auto dừng ngay khi `PEOPLE` vào vùng $d \le 0.33\text{m}$; **41/41 tests pass** (tổng suite **116/116 tests pass**, benchmark $20\text{ Hz}$ trung bình $3.38\text{ ms/tick}$).
 
 ---
 

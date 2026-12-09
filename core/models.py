@@ -27,6 +27,17 @@ LOCAL_GRID_SIZE_METERS: float = 8.0
 LOCAL_GRID_CELLS: int = 80
 DWA_CLEARANCE_MIN: float = 0.30
 SAFETY_BRAKE_DISTANCE: float = 0.33
+ROBOT_V_MAX: float = 1.0
+ROBOT_A_MAX: float = 2.0
+ROBOT_OMEGA_MAX: float = 1.5
+ROBOT_ALPHA_MAX: float = 3.0
+DWA_PREDICT_TIME: float = 1.2
+DWA_PREDICT_STEPS: int = 6
+DWA_HEADON_DETECT_RANGE: float = 1.5
+ROAMING_SPEED_MIN: float = 0.4
+ROAMING_SPEED_MAX: float = 0.6
+CUSTOMER_SPEED_MIN: float = 0.5
+CUSTOMER_SPEED_MAX: float = 0.8
 
 
 class RobotState(str, Enum):
