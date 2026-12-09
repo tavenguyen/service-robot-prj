@@ -235,7 +235,8 @@ class MapEditorWindow(QMainWindow):
             (EditorTool.TABLE, "Table + Chairs (3)", "3"),
             (EditorTool.PARKING_ZONE, "Parking Zone (4)", "4"),
             (EditorTool.PICKUP_WAYPOINT, "Pickup Waypoint (5)", "5"),
-            (EditorTool.DELETE, "Delete (6)", "6"),
+            (EditorTool.ENTRANCE, "Entrance (6)", "6"),
+            (EditorTool.DELETE, "Delete (7)", "7"),
         ]
         for tool, label, shortcut in tool_specs:
             btn = QPushButton(label, tools_group)
@@ -334,7 +335,8 @@ class MapEditorWindow(QMainWindow):
 
         # Page 0: None
         lbl_none = QLabel(
-            "Select a wall, table, service waypoint, parking zone, or pickup waypoint on the canvas.",
+            "Select a wall, table, service waypoint, parking zone, pickup waypoint, "
+            "or entrance on the canvas.",
             inspector_group,
         )
         lbl_none.setWordWrap(True)
@@ -349,6 +351,8 @@ class MapEditorWindow(QMainWindow):
         self.inspector_stack.addWidget(self._build_parking_inspector())
         # Page 4: Pickup Waypoint
         self.inspector_stack.addWidget(self._build_pickup_inspector())
+        # Page 5: Entrance
+        self.inspector_stack.addWidget(self._build_entrance_inspector())
 
         inspector_layout.addWidget(self.inspector_stack)
         layout.addWidget(inspector_group)
@@ -364,7 +368,7 @@ class MapEditorWindow(QMainWindow):
         validation_layout.addWidget(self.lbl_readiness_badge)
 
         self.checklist_labels: dict[str, QLabel] = {}
-        for key in ("perimeter", "parking", "pickup", "tables", "reachability"):
+        for key in ("perimeter", "parking", "pickup", "tables", "entrance", "reachability"):
             lbl = QLabel(validation_group)
             lbl.setWordWrap(True)
             lbl.setStyleSheet("QLabel { font-size: 11px; padding: 1px 2px; }")
@@ -483,6 +487,24 @@ class MapEditorWindow(QMainWindow):
         self.edit_pickup_id.textChanged.connect(self._on_pickup_inspector_changed)
         self.spin_pickup_x.valueChanged.connect(self._on_pickup_inspector_changed)
         self.spin_pickup_y.valueChanged.connect(self._on_pickup_inspector_changed)
+        return w
+
+    def _build_entrance_inspector(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self.edit_entrance_id = QLineEdit(w)
+        self.spin_ent_x = self._make_double_spin(0.0, 100.0)
+        self.spin_ent_y = self._make_double_spin(0.0, 100.0)
+        self.spin_ent_w = self._make_double_spin(0.2, 100.0)
+        self.spin_ent_h = self._make_double_spin(0.2, 100.0)
+        form.addRow("id:", self.edit_entrance_id)
+        form.addRow("x (m):", self.spin_ent_x)
+        form.addRow("y (m):", self.spin_ent_y)
+        form.addRow("w (m):", self.spin_ent_w)
+        form.addRow("h (m):", self.spin_ent_h)
+        self.edit_entrance_id.textChanged.connect(self._on_entrance_inspector_changed)
+        for spin in (self.spin_ent_x, self.spin_ent_y, self.spin_ent_w, self.spin_ent_h):
+            spin.valueChanged.connect(self._on_entrance_inspector_changed)
         return w
 
     def _init_status_bar(self) -> None:
@@ -730,7 +752,8 @@ class MapEditorWindow(QMainWindow):
         self.lbl_counts.setText(
             f"Walls: {len(self._rmap.walls)} | "
             f"Tables: {len(self._rmap.tables)} | "
-            f"Pickup Waypoints: {len(self._rmap.kitchen.pickup_waypoints)}"
+            f"Pickup Waypoints: {len(self._rmap.kitchen.pickup_waypoints)} | "
+            f"Entrances: {len(self._rmap.entrances)}"
         )
 
         self._last_audit = audit_map(self._rmap)
@@ -871,6 +894,16 @@ class MapEditorWindow(QMainWindow):
                 self.inspector_stack.setCurrentIndex(4)
                 return
 
+            if ref.kind == "entrance" and 0 <= ref.index < len(self._rmap.entrances):
+                ent = self._rmap.entrances[ref.index]
+                self.edit_entrance_id.setText(ent.id)
+                self.spin_ent_x.setValue(ent.x)
+                self.spin_ent_y.setValue(ent.y)
+                self.spin_ent_w.setValue(ent.w)
+                self.spin_ent_h.setValue(ent.h)
+                self.inspector_stack.setCurrentIndex(5)
+                return
+
             self.inspector_stack.setCurrentIndex(0)
         finally:
             self._updating_inspector = False
@@ -972,6 +1005,29 @@ class MapEditorWindow(QMainWindow):
         wp.id = new_id
         wp.x = self.spin_pickup_x.value()
         wp.y = self.spin_pickup_y.value()
+        self.canvas.update()
+        self._refresh_summary_and_validation()
+
+    def _on_entrance_inspector_changed(self) -> None:
+        if self._updating_inspector:
+            return
+        ref = self.canvas.selected
+        if (
+            ref is None
+            or ref.kind != "entrance"
+            or not (0 <= ref.index < len(self._rmap.entrances))
+        ):
+            return
+        new_id = self.edit_entrance_id.text().strip()
+        if not new_id:
+            return
+        self._push_undo_snapshot()
+        ent = self._rmap.entrances[ref.index]
+        ent.id = new_id
+        ent.x = self.spin_ent_x.value()
+        ent.y = self.spin_ent_y.value()
+        ent.w = self.spin_ent_w.value()
+        ent.h = self.spin_ent_h.value()
         self.canvas.update()
         self._refresh_summary_and_validation()
 

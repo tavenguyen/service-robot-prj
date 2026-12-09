@@ -32,6 +32,7 @@ from core.models import (
     MAX_SERVICE_DISTANCE,
     PARKING_SLOT_SPACING,
     ROBOT_RADIUS,
+    Entrance,
     ParkingZone,
     PickupWaypoint,
     Point2D,
@@ -46,6 +47,7 @@ MAX_SCALE: float = 80.0
 DEFAULT_SCALE: float = 50.0
 MIN_WALL_SIZE: float = 0.1
 MIN_PARKING_SIZE: float = 0.2
+MIN_ENTRANCE_RECT_SIZE: float = 0.2
 
 
 class EditorTool(str, Enum):
@@ -56,6 +58,7 @@ class EditorTool(str, Enum):
     TABLE = "table"
     PARKING_ZONE = "parking_zone"
     PICKUP_WAYPOINT = "pickup_waypoint"
+    ENTRANCE = "entrance"
     DELETE = "delete"
 
 
@@ -63,7 +66,14 @@ class EditorTool(str, Enum):
 class SelectionRef:
     """Reference to a currently selected object on the map."""
 
-    kind: Literal["wall", "table", "service_waypoint", "parking_zone", "pickup_waypoint"]
+    kind: Literal[
+        "wall",
+        "table",
+        "service_waypoint",
+        "parking_zone",
+        "pickup_waypoint",
+        "entrance",
+    ]
     index: int = 0
 
 
@@ -189,6 +199,12 @@ class MapEditorCanvas(QWidget):
             for idx, wp in enumerate(self._rmap.kitchen.pickup_waypoints):
                 if wp.id == wp_id:
                     ref = SelectionRef("pickup_waypoint", idx)
+                    break
+        elif target.startswith("entrance:"):
+            ent_id = target[len("entrance:") :]
+            for idx, ent in enumerate(self._rmap.entrances):
+                if ent.id == ent_id:
+                    ref = SelectionRef("entrance", idx)
                     break
         elif m := re.fullmatch(r"table:(\d+)\.service_waypoint", target):
             tid = int(m.group(1))
@@ -327,6 +343,8 @@ class MapEditorCanvas(QWidget):
             return 0 <= ref.index < len(self._rmap.kitchen.pickup_waypoints)
         if ref.kind == "parking_zone":
             return self._rmap.kitchen.parking_zone is not None
+        if ref.kind == "entrance":
+            return 0 <= ref.index < len(self._rmap.entrances)
         return False
 
     def _remove_ref(self, ref: SelectionRef) -> None:
@@ -338,6 +356,8 @@ class MapEditorCanvas(QWidget):
             del self._rmap.kitchen.pickup_waypoints[ref.index]
         elif ref.kind == "parking_zone":
             self._rmap.kitchen.parking_zone = None
+        elif ref.kind == "entrance":
+            del self._rmap.entrances[ref.index]
 
     def _hit_test(self, wx: float, wy: float) -> SelectionRef | None:
         tol = max(0.22, 10.0 / self._transform.scale)
@@ -362,6 +382,10 @@ class MapEditorCanvas(QWidget):
         for idx in range(len(self._rmap.walls) - 1, -1, -1):
             if self._rmap.walls[idx].contains_point(wx, wy):
                 return SelectionRef("wall", idx)
+
+        for idx in range(len(self._rmap.entrances) - 1, -1, -1):
+            if self._rmap.entrances[idx].contains_point(wx, wy):
+                return SelectionRef("entrance", idx)
 
         pz = self._rmap.kitchen.parking_zone
         if pz is not None:
@@ -420,7 +444,7 @@ class MapEditorCanvas(QWidget):
                 self._drag_obj_origin = self._get_ref_origin(hit)
             return
 
-        if self._tool in (EditorTool.WALL, EditorTool.PARKING_ZONE):
+        if self._tool in (EditorTool.WALL, EditorTool.PARKING_ZONE, EditorTool.ENTRANCE):
             sx, sy = self._snap_and_clamp(wx, wy)
             self._dragging = True
             self._drag_started_edit = False
@@ -491,7 +515,7 @@ class MapEditorCanvas(QWidget):
             self.update()
             return
 
-        if self._tool in (EditorTool.WALL, EditorTool.PARKING_ZONE):
+        if self._tool in (EditorTool.WALL, EditorTool.PARKING_ZONE, EditorTool.ENTRANCE):
             sx, sy = self._snap_and_clamp(wx, wy)
             self._drag_current_world = (sx, sy)
             if self._tool == EditorTool.PARKING_ZONE:
@@ -534,6 +558,20 @@ class MapEditorCanvas(QWidget):
             self.update()
             return
 
+        if self._tool == EditorTool.ENTRANCE:
+            sx, sy = self._snap_and_clamp(wx, wy)
+            self._drag_current_world = (sx, sy)
+            rx, ry, rw, rh = self._rubber_band_world_rect()
+            if rw >= MIN_ENTRANCE_RECT_SIZE and rh >= MIN_ENTRANCE_RECT_SIZE:
+                self.before_edit.emit()
+                self._rmap.entrances.append(
+                    Entrance(self._rmap.next_entrance_id(), rx, ry, rw, rh)
+                )
+                self.select(SelectionRef("entrance", len(self._rmap.entrances) - 1))
+                self.map_changed.emit()
+            self.update()
+            return
+
         if self._tool == EditorTool.PARKING_ZONE:
             sx, sy = self._snap_and_clamp(wx, wy)
             self._drag_current_world = (sx, sy)
@@ -559,6 +597,9 @@ class MapEditorCanvas(QWidget):
         if ref.kind == "pickup_waypoint":
             wp = self._rmap.kitchen.pickup_waypoints[ref.index]
             return (wp.x, wp.y)
+        if ref.kind == "entrance":
+            ent = self._rmap.entrances[ref.index]
+            return (ent.x, ent.y)
         pz = self._rmap.kitchen.parking_zone
         assert pz is not None
         return (pz.x, pz.y)
@@ -644,6 +685,23 @@ class MapEditorCanvas(QWidget):
                 self._drag_started_edit = True
             pz.x = nx
             pz.y = ny
+            return
+
+        if ref.kind == "entrance":
+            ent = self._rmap.entrances[ref.index]
+            nx, ny = self._snap_and_clamp(
+                tx_raw,
+                ty_raw,
+                max_x=self._rmap.width - ent.w,
+                max_y=self._rmap.height - ent.h,
+            )
+            if math.isclose(nx, ent.x, abs_tol=1e-6) and math.isclose(ny, ent.y, abs_tol=1e-6):
+                return
+            if not self._drag_started_edit:
+                self.before_edit.emit()
+                self._drag_started_edit = True
+            ent.x = nx
+            ent.y = ny
 
     # ------------------------------------------------------------------
     # Painting
@@ -672,6 +730,7 @@ class MapEditorCanvas(QWidget):
 
         severities = self._build_target_severities()
         self._draw_parking_zone(painter)
+        self._draw_entrances(painter, severities)
         self._draw_walls(painter, severities)
         self._draw_tables(painter, severities)
         self._draw_pickup_waypoints(painter, severities)
@@ -906,6 +965,34 @@ class MapEditorCanvas(QWidget):
                     str(idx),
                 )
 
+    def _draw_entrances(
+        self,
+        painter: QPainter,
+        severities: dict[str, Literal["ERROR", "WARNING"]],
+    ) -> None:
+        for idx, ent in enumerate(self._rmap.entrances):
+            is_sel = self._selected == SelectionRef("entrance", idx)
+            rect = self._transform.world_rect_to_screen(ent.x, ent.y, ent.w, ent.h)
+            sev = severities.get(f"entrance:{ent.id}")
+
+            painter.setBrush(QBrush(QColor(0, 150, 136, 48)))
+            if is_sel:
+                painter.setPen(QPen(QColor("#004D40"), 2.5, Qt.DashLine))
+            elif sev == "ERROR":
+                painter.setPen(QPen(QColor("#D32F2F"), 2.4))
+            elif sev == "WARNING":
+                painter.setPen(QPen(QColor("#EF6C00"), 2.0, Qt.DashLine))
+            else:
+                painter.setPen(QPen(QColor("#00796B"), 1.8))
+            painter.drawRect(rect)
+
+            painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
+            painter.setPen(QColor("#004D40") if sev != "ERROR" else QColor("#B71C1C"))
+            painter.drawText(rect, Qt.AlignCenter, f"{ent.id} (IN/OUT)")
+
+            if sev == "ERROR":
+                self._draw_error_badge(painter, QPointF(rect.right(), rect.top()))
+
     def _draw_walls(
         self,
         painter: QPainter,
@@ -1130,7 +1217,11 @@ class MapEditorCanvas(QWidget):
         painter.drawPolygon(poly)
 
     def _draw_rubber_band(self, painter: QPainter) -> None:
-        if not self._dragging or self._tool not in (EditorTool.WALL, EditorTool.PARKING_ZONE):
+        if not self._dragging or self._tool not in (
+            EditorTool.WALL,
+            EditorTool.PARKING_ZONE,
+            EditorTool.ENTRANCE,
+        ):
             return
         rx, ry, rw, rh = self._rubber_band_world_rect()
         rect = self._transform.world_rect_to_screen(rx, ry, rw, rh)
@@ -1140,6 +1231,11 @@ class MapEditorCanvas(QWidget):
             painter.setPen(QPen(QColor("#263238"), 1.5, Qt.DashLine))
             painter.drawRect(rect)
             badge = f"{rw:.1f} x {rh:.1f} m"
+        elif self._tool == EditorTool.ENTRANCE:
+            painter.setBrush(QBrush(QColor(0, 150, 136, 55)))
+            painter.setPen(QPen(QColor("#00796B"), 1.8, Qt.DashLine))
+            painter.drawRect(rect)
+            badge = f"{rw:.1f}m × {rh:.1f}m"
         else:
             painter.setBrush(QBrush(QColor(33, 150, 243, 55)))
             painter.setPen(QPen(QColor("#1565C0"), 1.8, Qt.DashLine))

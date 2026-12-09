@@ -199,7 +199,14 @@ def test_readiness_checklist_and_badge_on_default_map(qapp: QApplication) -> Non
         assert window.chk_reachability.isChecked() is False
         assert window._last_audit is not None
         status_by_key = {c.key: c.status for c in window._last_audit.checklist}
-        assert set(status_by_key) == {"perimeter", "parking", "pickup", "tables", "reachability"}
+        assert set(status_by_key) == {
+            "perimeter",
+            "parking",
+            "pickup",
+            "tables",
+            "entrance",
+            "reachability",
+        }
         assert all(status == "PASS" for status in status_by_key.values())
     finally:
         window.close()
@@ -249,5 +256,55 @@ def test_reachability_overlay_render_and_filter(qapp: QApplication) -> None:
         window.combo_issue_filter.setCurrentIndex(err_idx)
         pixmap = window.canvas.grab()
         assert not pixmap.isNull()
+    finally:
+        window.close()
+
+
+def test_entrance_tool_inspector_and_roundtrip(qapp: QApplication, tmp_path: Path) -> None:
+    window = MapEditorWindow(Path("config/default_map.json"))
+    try:
+        assert len(window.rmap.entrances) == 1
+        assert "Entrances: 1" in window.lbl_counts.text()
+
+        # 1. Draw a new Entrance (E2) using EditorTool.ENTRANCE
+        window._select_tool(EditorTool.ENTRANCE)
+        _drag_world(window, 18.0, 0.0, 19.2, 0.4)
+        assert len(window.rmap.entrances) == 2
+        assert window.rmap.entrances[1].id == "E2"
+        assert window.canvas.selected == SelectionRef("entrance", 1)
+        assert window.inspector_stack.currentIndex() == 5
+        assert window.edit_entrance_id.text() == "E2"
+        assert "Entrances: 2" in window.lbl_counts.text()
+
+        # 2. Edit spin_ent_w in Inspector and test undo/redo
+        original_w = window.rmap.entrances[1].w
+        window.spin_ent_w.setValue(1.8)
+        assert window.rmap.entrances[1].w == pytest.approx(1.8)
+
+        assert window.undo() is True
+        assert window.rmap.entrances[1].w == pytest.approx(original_w)
+        assert window.redo() is True
+        assert window.rmap.entrances[1].w == pytest.approx(1.8)
+
+        # 3. Export to temporary JSON and reload, verifying entrances round-trip
+        out_file = tmp_path / "entrance_roundtrip.json"
+        window.export_to_path(out_file)
+        assert out_file.exists()
+
+        reloaded = MapEditorWindow()
+        try:
+            reloaded.load_from_path(out_file)
+            assert len(reloaded.rmap.entrances) == 2
+            assert reloaded.rmap.entrances[1].id == "E2"
+            assert reloaded.rmap.entrances[1].w == pytest.approx(1.8)
+
+            # 4. Test select_by_target("entrance:E1") selects SelectionRef("entrance", 0)
+            ref = reloaded.canvas.select_by_target("entrance:E1")
+            assert ref == SelectionRef("entrance", 0)
+            assert reloaded.canvas.selected == SelectionRef("entrance", 0)
+            assert reloaded.inspector_stack.currentIndex() == 5
+            assert reloaded.edit_entrance_id.text() == "E1"
+        finally:
+            reloaded.close()
     finally:
         window.close()
