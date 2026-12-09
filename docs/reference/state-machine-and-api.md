@@ -1,6 +1,6 @@
 # State Machine & Vòng đời Dữ liệu (State Machine Reference)
 
-Tài liệu tham chiếu đầy đủ các trạng thái và điều kiện chuyển trạng thái của `OmniRobot`, `DishOrder` và `Table`.
+Tài liệu tham chiếu đầy đủ các trạng thái và điều kiện chuyển trạng thái của `OmniRobot`, `DishOrder`, `Table` và `Person`.
 
 ---
 
@@ -56,3 +56,29 @@ PENDING_PICKUP ──▶ ORDER_COLLECTED ──▶ COOKING ──▶ READY_FOR_D
 | `DELIVERED` | Đã giao xong cho khách | Xóa khỏi bảng hàng đợi chưa phục vụ |
 
 * **Quy tắc trạng thái `Table`:** Do cơ chế giao cuốn chiếu, một bàn có thể đồng thời có món ở các trạng thái khác nhau (ví dụ: 1 món `DELIVERED`, 1 món `IN_TRANSIT`, 2 món `COOKING`). Bàn chỉ trở về trạng thái trống hoàn toàn khi **tất cả** `DishOrder` của bàn đạt `DELIVERED`.
+
+---
+
+## 3. State Machine của `Person` (Khách hàng — 5 trạng thái)
+
+Mỗi nhóm khách hàng có kích thước $1 - \min(\text{số ghế}, 4)$ người, di chuyển theo luồng `Entrance -> Table -> Eat -> Exit`:
+
+| Trạng thái | Ý nghĩa | Điều kiện chuyển tiếp |
+| :--- | :--- | :--- |
+| `ENTERING` | Spawn nối tiếp (`staggered` $0.6 - 0.9\text{s}$) theo nhóm tại `Entrance`, đi theo A* + social force nhẹ tới ghế trống của bàn đích | $\rightarrow$ `SEATED_WAITING` (khi tới ghế trống của bàn đích) |
+| `SEATED_WAITING` | Ngồi cố định trên ghế bàn, phát sinh đơn gọi món (khi bật `Auto Customer Flow` hoặc người dùng đặt món trên bàn trống) | $\rightarrow$ `EATING` (toàn bộ `DishOrder` của bàn đạt `DELIVERED`) |
+| `EATING` | Khách đang dùng bữa tại bàn, đếm ngược `eating_time` ($8.0 - 15.0\text{s}$) | $\rightarrow$ `EXITING` (hết `eating_time`) |
+| `EXITING` | Cả nhóm đứng dậy rời bàn, đi theo A* + social force nhẹ tới `Entrance` gần nhất | $\rightarrow$ `EXITED` (khi ra tới vùng `Entrance`) |
+| `EXITED` | Ra khỏi cổng, despawn và giải phóng bàn | Kết thúc vòng đời |
+
+```mermaid
+stateDiagram-v2
+    [*] --> ENTERING: Spawn theo nhóm tại Entrance (staggered 0.6-0.9s)
+    ENTERING --> SEATED_WAITING: Tới ghế trống của bàn đích
+    SEATED_WAITING --> EATING: Toàn bộ DishOrder của bàn đạt DELIVERED
+    EATING --> EXITING: Hết thời gian eating_time (8.0-15.0s)
+    EXITING --> EXITED: Tới Entrance gần nhất
+    EXITED --> [*]: Despawn & giải phóng bàn
+```
+
+* **Tương tác vật lý:** Khi ở trạng thái `ENTERING` và `EXITING`, mỗi `Person` đóng vai trò là **vật cản động vật lý** ($R = 0.25\text{ m}$) đối với cảm biến **LiDAR 360°**, bộ quy hoạch **Omni-DWA** và cơ chế **Hard Safety Brake** của robot.

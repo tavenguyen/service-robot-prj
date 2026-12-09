@@ -41,3 +41,12 @@ Mỗi robot mang tối đa **3 khay (`capacity = 3`)**, mỗi khay chứa **1 m�
 | **Người (`PEOPLE`) đứng chặn tâm Waypoint** | `PEOPLE` di chuyển Random Walk nên có thể vô tình đứng đè lên `service_waypoint`. Nếu robot đã vào bán kính $\le 0.8\text{m}$ quanh waypoint đích nhưng tâm bị chặn quá $2.0\text{s}$, robot được phép dừng phục vụ ngay tại vị trí an toàn hiện tại (miễn cách tâm bàn $\le 1.2\text{m}$). |
 | **Xóa Robot đang làm nhiệm vụ (`- Remove Robot`)** | Để tránh mất đơn hàng của khách, hệ thống thu hồi tức thì: trả các món Phase 1 về `PENDING_PICKUP`, hoặc trả toàn bộ các món trên khay Phase 2 về hàng đợi `READY_FOR_DELIVERY` tại bếp để robot khác nhận thay. |
 | **Chuyển `Auto` $\rightarrow$ `Manual` $\rightarrow$ `Auto`** | Toàn bộ nhiệm vụ, món trên khay và trạng thái trước đó (`prev_state`) được đóng băng và bảo toàn. Khi bật lại `Auto`, robot lập tức tính lại đường dẫn từ vị trí mới. |
+
+---
+
+## 4. Luồng Khách hàng (`Customer Flow`) & Vật cản Động Thực tế
+
+Thay vì chỉ sinh người đi lại ngẫu nhiên toàn bản đồ, mô hình **Customer Group Flow** (`Entrance -> Table -> Eat -> Exit`) tạo ra dòng giao thông có mục đích trên các hành lang nối giữa cổng vào và bàn ăn:
+
+* **Vật cản động trên hành lang:** Khi ở trạng thái `ENTERING` và `EXITING`, các thành viên trong nhóm di chuyển theo đường dẫn A* kết hợp social force nhẹ ($R = 0.25\text{ m}$), tạo thành lưu lượng người đi bộ thực tế buộc LiDAR 360°, Omni-DWA và Hard Safety Brake của đội robot phải nhường đường và né tránh động.
+* **Tách biệt khỏi `service_waypoint` khi ngồi bàn:** Khi tới bàn đích (`SEATED_WAITING` và `EATING`), khách ngồi cố định trên các ghế (`chairs`) của bàn, không đứng chắn lên `service_waypoint` hay lối đi phục vụ. Nhờ vậy robot vẫn tiếp cận bàn ổn định, trong khi vẫn giữ cơ chế ngoại lệ kẹt waypoint ($\le 0.8\text{m}$ sau $2.0\text{s}$) để xử lý các tình huống có khách đang di chuyển ngang qua hoặc `Roaming People` đứng gần.

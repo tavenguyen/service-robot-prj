@@ -90,4 +90,8 @@ $$G(v_x, v_y, \omega) = \alpha \cdot \text{heading\_score} + \beta \cdot \text{c
 | Khoảng cách tâm ô đỗ `parking_zone` | $\ge 2.5 R = 0.65\text{ m}$ |
 | Thời gian đếm ngược nhận / giao món | $2.0\text{ s}$ |
 | Bán kính kích hoạt ngoại lệ kẹt waypoint | $\le 0.8\text{ m}$ (chờ $> 2.0\text{ s}$), phục vụ nếu cách tâm bàn $\le 1.2\text{ m}$ |
-| Bán kính & Tốc độ `PEOPLE` | $R = 0.25\text{ m}$, Random Walk $0.4 - 0.6\text{ m/s}$ ($0 - 15$ người) |
+| Bán kính `Person` (`PEOPLE` & khách hàng) | $R = 0.25\text{ m}$ |
+| Nhóm khách hàng (`Customer Group Flow`) | Kích thước $1 - \min(\text{số ghế}, 4)$ người/nhóm; staggered spawn $0.6 - 0.9\text{ s}$ |
+| Tốc độ đi bộ khách hàng (`ENTERING` / `EXITING`) | $0.5 - 0.8\text{ m/s}$ (quy hoạch A* + local social force nhẹ) |
+| Thời gian ăn (`eating_time`) | $8.0 - 15.0\text{ s}$ |
+| Khách vãng lai (`Roaming People`, tùy chọn) | $0 - 15$ người, Random Walk $0.4 - 0.6\text{ m/s}$ |

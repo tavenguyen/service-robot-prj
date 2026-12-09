@@ -12,7 +12,8 @@ Tài liệu tham chiếu giao diện và tương tác của hai ứng dụng PyQ
   2. **Đặt Bàn + Ghế + Service Waypoint:** Tự động đánh số tăng dần (`Table 1, 2...`), cho phép kéo chỉnh vị trí `service_waypoint` cạnh bàn.
   3. **Khoanh vùng `Parking Zone`:** Hiển thị ngay sức chứa tối đa $N_{\max}$ tính được theo khoảng cách tâm $\ge 0.65\text{m}$.
   4. **Đặt `Pickup Waypoints`:** Thêm/chỉnh các điểm lấy món dọc quầy bếp.
-  5. **Xóa đối tượng** & **`Export JSON` / `Load JSON`**.
+  5. **Đặt Cổng vào (`Entrance`):** Kéo thả hình chữ nhật vùng cổng ra/vào (`E1, E2...`).
+  6. **Xóa đối tượng** & **`Export JSON` / `Load JSON`**.
 
 ---
 
@@ -22,8 +23,8 @@ Tài liệu tham chiếu giao diện và tương tác của hai ứng dụng PyQ
 * **Bố cục 2 cột:**
 
 ### Cột trái (70% chiều rộng) — Sàn Mô phỏng Nhà hàng (`sim_canvas.py`)
-* Hiển thị tường, bàn đánh số, ghế, vùng bếp (`Parking Zone` & `Pickup Waypoints`), `PEOPLE` (vòng tròn $R = 0.25\text{m}$ có nhãn `PEOPLE`), và các `OmniRobot` (ID, số khay `0/3` – `3/3`, hệ trục thân $X_R$ đỏ / $Y_R$ xanh lá).
-* Click chuột trực tiếp vào bất kỳ bàn nào sẽ mở `OrderDialog` (`order_dialog.py`) để chọn món + số lượng theo 5 nhóm (`category`) hoặc bấm `Random Order`.
+* Hiển thị tường, bàn đánh số, ghế, vùng bếp (`Parking Zone` & `Pickup Waypoints`), vùng cổng (`Entrance`: `E1, E2...`), `PEOPLE` (nhóm khách hàng theo luồng `Entrance -> Table -> Eat -> Exit` và `Roaming People` tùy chọn, vẽ dưới dạng vòng tròn $R = 0.25\text{m}$), và các `OmniRobot` (ID, số khay `0/3` – `3/3`, hệ trục thân $X_R$ đỏ / $Y_R$ xanh lá).
+* Click chuột trực tiếp vào bất kỳ bàn nào sẽ mở `OrderDialog` (`order_dialog.py`) để chọn món + số lượng theo 5 nhóm (`category`) hoặc bấm `Random Order`. Theo cơ chế **hybrid trigger**, khi người dùng đặt món trên bàn đang trống (hoặc khi bật `Auto Customer Flow`), hệ thống đồng thời spawn nhóm khách tương ứng từ `Entrance` đi tới bàn.
 
 ### Cột phải (30% chiều rộng) — Bảng Điều khiển (`control_panel.py`)
 1. **Khối 1 — Quản lý Đội Robot, Debug & Benchmark Metrics:**
@@ -36,8 +37,8 @@ Tài liệu tham chiếu giao diện và tương tác của hai ứng dụng PyQ
 2. **Khối 2 — Hàng đợi & Bàn chưa phục vụ:**
    * Bảng `QTableWidget` cập nhật thời gian thực 4 cột: `Bàn` | `Danh sách món` | `Trạng thái` (`Chờ nhận order` / `Đang nấu (Xs)` / `Chờ giao` / `Đang giao`) | `Robot`.
 3. **Khối 3 — Điều khiển Kịch bản:**
-   * Checkbox `Auto Random Order` + Slider tần suất gọi món (giây/đơn).
-   * Slider số lượng `People` ($0 - 15$).
+   * Checkbox `Auto Customer Flow` (tự động spawn nhóm khách từ `Entrance` tới bàn trống và phát sinh đơn gọi món) / `Auto Random Order` + Slider tần suất.
+   * Slider số lượng `Roaming People` ($0 - 15$, tùy chọn thêm người đi dạo ngẫu nhiên bên cạnh luồng khách hàng).
    * Cụm nút `Start / Pause / Reset`:
-     * `Pause`: Đóng băng toàn bộ vật lý, bộ đếm nấu ăn và giao hàng, vẫn cho phép click xem thông tin robot/bàn.
-     * `Reset`: Xóa sạch đơn hàng, đưa toàn bộ robot về `parking_zone`, đặt lại vị trí ngẫu nhiên cho `PEOPLE`.
+     * `Pause`: Đóng băng toàn bộ vật lý, bộ đếm nấu ăn, giao hàng và `eating_time`, vẫn cho phép click xem thông tin robot/bàn.
+     * `Reset`: Xóa sạch đơn hàng, đưa toàn bộ robot về `parking_zone`, giải phóng bàn và đặt lại trạng thái `PEOPLE` / `Roaming People`.

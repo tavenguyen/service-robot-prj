@@ -88,6 +88,11 @@ Tất cả tọa độ và kích thước dùng đơn vị **mét ($\text{m}$)**
       ],
       "service_waypoint": { "x": 7.0, "y": 10.5 }
     }
+  ],
+  "entrances": [
+    { "id": "E1", "x": 9.2, "y": 0.2, "w": 1.6, "h": 0.8 }
   ]
 }
 ```
+
+* **Ghi chú trường `entrances`:** Danh sách các vùng cổng vào/ra của nhà hàng. Hỗ trợ nhiều cổng (`E1`, `E2`...), trong đó `(x, y)` là tọa độ góc dưới-trái tính bằng mét ($\text{m}$) và `w`, `h` là chiều rộng, chiều cao của vùng cổng.
