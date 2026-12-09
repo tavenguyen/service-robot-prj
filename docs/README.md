@@ -2,6 +2,8 @@
 
 Bộ tài liệu kỹ thuật được tổ chức theo chuẩn **Diátaxis Framework** (chia theo 4 nhóm mục đích đọc):
 
+* **[Roadmap Triển khai](roadmap.md)** — Lộ trình 7 giai đoạn (Phase 0 $\rightarrow$ Phase 6), tiến độ hiện tại và tiêu chí hoàn thành từng giai đoạn.
+
 ## 1. Explanation (Giải thích Kiến trúc & Thuật toán)
 Dành cho người muốn hiểu **tại sao** hệ thống được thiết kế như vậy:
 * [Tổng quan Kiến trúc Hệ thống](explanation/architecture-overview.md) — Kiến trúc Không gian Lai, tách tầng `core/`–`ui/` và vòng lặp $20\text{ Hz}$.

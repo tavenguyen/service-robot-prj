@@ -1,0 +1,106 @@
+# Roadmap Triển khai — `restaurant_robot_sim`
+
+Lộ trình phát triển gồm **7 giai đoạn (Phase 0 $\rightarrow$ Phase 6)**, sắp xếp theo thứ tự phụ thuộc từ nền tảng dữ liệu đến lõi mô phỏng, giao diện và kiểm thử bảo vệ đồ án.
+
+```mermaid
+flowchart LR
+    P0["Phase 0: Nền tảng & Dữ liệu"] --> P1["Phase 1: Map Editor"]
+    P0 --> P2["Phase 2: Grid, LiDAR & A*/Dijkstra"]
+    P2 --> P3["Phase 3: OmniRobot, DWA & Safety"]
+    P3 --> P4["Phase 4: Task Scheduler & FSM"]
+    P4 --> P5["Phase 5: Main Simulator UI"]
+    P5 --> P6["Phase 6: Test, Benchmark & Docs"]
+```
+
+---
+
+## Tổng quan Tiến độ
+
+| Phase | Tên giai đoạn | Trạng thái | Tóm tắt hiện trạng |
+| :--- | :--- | :--- | :--- |
+| **Phase 0** | Khởi tạo & Dữ liệu chuẩn | `In Progress` (~75%) | Đã có `uv`/`pyproject.toml`, map JSON, map models & validator; còn thiếu `config/menu.json` và runtime models. |
+| **Phase 1** | Trình thiết kế Bản đồ (`map_editor.py`) | `Done` (100%) | Hoàn thiện toàn bộ tính năng vẽ/validate/JSON + **34/34 unit tests pass**. |
+| **Phase 2** | Lưới, LiDAR & Quy hoạch Toàn cục | `Not Started` | Chưa tạo `occupancy_grid.py`, `lidar.py`, `global_planners.py`. |
+| **Phase 3** | Động học, Omni-DWA & An toàn | `Not Started` | Chưa tạo `omni_robot.py`, `dwa_planner.py`. |
+| **Phase 4** | Điều phối Đa Robot & Nhà bếp | `Not Started` | Chưa tạo `task_scheduler.py`. |
+| **Phase 5** | Giao diện Mô phỏng Chính (`main_sim.py`) | `Not Started` | Chưa tạo `sim_canvas.py`, `order_dialog.py`, `control_panel.py`, `main_sim.py`. |
+| **Phase 6** | Kiểm thử, Benchmark & Báo cáo | `Not Started` | Chưa có tests lõi mô phỏng, số liệu benchmark và bài tutorial. |
+
+---
+
+## Chi tiết Từng Giai đoạn
+
+### Phase 0: Khởi tạo & Dữ liệu chuẩn (`In Progress`)
+* **Mục tiêu:** Chốt môi trường chạy, dữ liệu JSON mẫu và toàn bộ domain models/enums.
+* **Đã hoàn thành:**
+  * [pyproject.toml](../pyproject.toml), `uv.lock`, `.venv/`
+  * [config/default_map.json](../config/default_map.json), [config/vie_restaurant.json](../config/vie_restaurant.json)
+  * [core/models.py](../core/models.py) (map models: `Wall`, `Chair`, `Table`, `ParkingZone`, `PickupWaypoint`, `KitchenZone`, `Entrance`, `RestaurantMap`), [core/map_io.py](../core/map_io.py), [core/map_validator.py](../core/map_validator.py)
+* **Còn cần làm:**
+  * Tạo `config/menu.json` gồm 26 món (5 nhóm) theo [JSON Schemas](reference/json-schemas.md).
+  * Bổ sung `DishOrder`, `Person`, `RobotState` (9 trạng thái) và `DishStatus` (6 trạng thái) vào `core/models.py` theo [State Machine Reference](reference/state-machine-and-api.md).
+* **Done Criteria:** Load thành công cả `menu.json` và `default_map.json`; các model/enum có validation và unit test.
+
+---
+
+### Phase 1: Trình thiết kế Bản đồ (`Done`)
+* **Mục tiêu:** Xây dựng ứng dụng độc lập `map_editor.py` để thiết kế và kiểm định bản đồ nhà hàng.
+* **Deliverables (đã xong):** [map_editor.py](../map_editor.py), [ui/coord_transform.py](../ui/coord_transform.py), [ui/map_editor_canvas.py](../ui/map_editor_canvas.py), `tests/test_map_*.py`.
+* **Done Criteria:** Vẽ/chỉnh/xóa tường, bàn/ghế/`service_waypoint`, `parking_zone` (tính $N_{\max}$), `pickup_waypoints`, `entrances`; `Load/Export JSON` chuẩn xác; **34/34 tests pass**.
+
+---
+
+### Phase 2: Lưới, LiDAR & Quy hoạch Toàn cục (`Not Started`)
+* **Mục tiêu:** Xây dựng tầng nhận thức không gian và tìm đường toàn cục trên bản đồ lưới.
+* **Deliverables:** `core/occupancy_grid.py`, `core/lidar.py`, `core/global_planners.py`.
+* **Công việc chính:**
+  * `Global Static Occupancy Grid` ($200 \times 140$ ô, $0.1\text{m/ô}$, inflate $0.30\text{m}$) và `Local Occupancy Grid` ($80 \times 80$ ô, $8.0\text{m} \times 8.0\text{m}$ quanh robot).
+  * `LiDAR 360°`: 120 tia ($3^\circ$), $R_{\max} = 4.0\text{m}$, nhiễu $\mathcal{N}(0, 0.01^2)$, quét 4 lớp vật cản vật lý, xuyên vùng ảo.
+  * `A*` (Euclidean) và `Dijkstra` ($h = 0$) 8 hướng, tự tìm free cell gần nhất làm Start Node khi robot lẹm vùng inflate, trả về `Plan Time (ms)` và `Visited Nodes`.
+* **Done Criteria:** A* và Dijkstra tìm được đường đi hợp lệ trên `default_map.json`; A* có số node duyệt ít hơn Dijkstra; unit test pass.
+
+---
+
+### Phase 3: Động học, Omni-DWA & An toàn (`Not Started`)
+* **Mục tiêu:** Điều khiển robot di chuyển mượt trong không gian liên tục, né vật cản động và chống va chạm tuyệt đối.
+* **Deliverables:** `core/omni_robot.py`, `core/dwa_planner.py`.
+* **Công việc chính:**
+  * Động học OmniRobot 3-DOF ($R = 0.25\text{m}$, $v_{\max} = 1.0\text{ m/s}$, $a_{\max} = 2.0\text{ m/s}^2$, $\omega_{\max} = 1.5\text{ rad/s}$) và chế độ Manual (`W/S/A/D/Q/E` theo Body Frame).
+  * `Omni-DWA` ($\Delta t = 0.05\text{s}$, $T_{\text{predict}} = 1.2\text{s}$), 4 thành phần hàm mục tiêu chuẩn hóa + Right-Hand Rule Bias + Dynamic Priority.
+  * `Hard Safety Brake` ($d_{\text{safe}} = 0.33\text{m}$): chiếu pháp tuyến ở Manual (trượt dọc, không đâm xuyên), phanh đứng ở Auto.
+  * Chuyển động Random Walk ($0.4 - 0.6\text{ m/s}$) cho `PEOPLE`.
+* **Done Criteria:** Hai robot đi ngược chiều trong hành lang tự né nhau không deadlock; Manual không thể đi xuyên tường/bàn; Auto dừng ngay khi `PEOPLE` vào vùng $d \le 0.33\text{m}$.
+
+---
+
+### Phase 4: Điều phối Đa Robot & Nhà bếp (`Not Started`)
+* **Mục tiêu:** Hiện thực hóa bộ lập lịch đội robot, trạng thái bếp và toàn bộ kịch bản phục vụ 2 pha.
+* **Deliverables:** `core/task_scheduler.py`.
+* **Công việc chính:**
+  * Quản lý `parking_zone` (`reserved_slots`, hard cap $N_{\max}$) và `pickup_waypoints` (`reserved_waypoints`, `WAITING_PICKUP_SLOT`).
+  * State Machine 9 trạng thái cho `OmniRobot` và vòng đời 6 trạng thái cho `DishOrder`.
+  * Phục vụ 2 pha: Phase 1 nhận trọn phiếu ($2.0\text{s}$), bếp nấu độc lập từng món theo `prep_time`; Phase 2 gom tối đa 3 khay + sắp xếp bàn bằng **Nearest Neighbor** + giao cuốn chiếu ($2.0\text{s}$/bàn).
+  * Xử lý đủ 5 tình huống biên: cộng dồn order, bàn gọi $> 3$ món, `PEOPLE` chặn waypoint $> 2.0\text{s}$, `- Remove Robot` re-queue, chuyển `Auto` $\leftrightarrow$ `Manual`.
+* **Done Criteria:** Chạy kịch bản headless đa robot từ lúc gọi món đến khi mọi `DishOrder` đạt `DELIVERED` không bị rò rỉ slot hay kẹt trạng thái.
+
+---
+
+### Phase 5: Giao diện Mô phỏng Chính (`Not Started`)
+* **Mục tiêu:** Kết nối tầng lõi với ứng dụng PyQt5 `main_sim.py` chạy thời gian thực $20\text{ Hz}$.
+* **Deliverables:** `ui/sim_canvas.py`, `ui/order_dialog.py`, `ui/control_panel.py`, `main_sim.py`.
+* **Công việc chính:**
+  * Canvas 70% hiển thị sàn nhà hàng, robot (`ID`, khay `0/3–3/3`, trục `Body Frame`), `PEOPLE`, và 6 lớp Debug bật/tắt độc lập (`Global Grid`, `Local Occupancy Grid`, `Planned Path`, `LiDAR 360°`, `DWA Trajectories`, `Body Frame`).
+  * `OrderDialog` click bàn chọn món theo 5 nhóm (`category`) hoặc `Random Order`.
+  * Panel 30%: Quản lý đội robot (`+ Add` khóa tại $N_{\max}$, `- Remove`, `Auto/Manual`, chọn `A*/Dijkstra` riêng từng robot, Benchmark Metrics), bảng Order 4 cột thời gian thực, điều khiển kịch bản (`Auto Random Order`, slider `People` $0 - 15$, `Start / Pause / Reset`).
+* **Done Criteria:** Chạy mượt $20\text{ Hz}$, đổi `A*` $\leftrightarrow$ `Dijkstra` hoặc `Auto` $\leftrightarrow$ `Manual` giữa chừng hoạt động đúng; `Pause` đóng băng mọi bộ đếm; `Reset` khôi phục sạch trạng thái ban đầu.
+
+---
+
+### Phase 6: Kiểm thử, Benchmark & Tài liệu Bảo vệ (`Not Started`)
+* **Mục tiêu:** Đảm bảo độ ổn định toàn hệ thống, tổng hợp số liệu so sánh thuật toán và hoàn thiện hướng dẫn thực hành.
+* **Deliverables:** `tests/test_*.py` (cho toàn bộ `core/`), `docs/tutorials/`.
+* **Công việc chính:**
+  * Viết unit/integration tests cho `occupancy_grid`, `lidar`, `global_planners`, `dwa_planner`, `task_scheduler`.
+  * Stress-test kịch bản tải cao (tối đa $N_{\max}$ robot + $15$ `PEOPLE` + `Auto Random Order`).
+  * Chốt bảng so sánh định lượng `A*` vs `Dijkstra` (`Plan Time`, `Visited Nodes`, `Distance`) và viết bài hướng dẫn chạy lần đầu trong `docs/tutorials/`.
+* **Done Criteria:** Toàn bộ test suite pass, không lỗi runtime trong kịch bản stress-test, đủ số liệu minh chứng cho buổi bảo vệ đồ án.
