@@ -661,6 +661,33 @@ class SimCanvas(QWidget):
                 painter.setBrush(Qt.NoBrush)
                 painter.drawEllipse(center, r_px + 4.0, r_px + 4.0)
 
+            # 3 omni-wheels spaced at 120 deg in Body Frame (60, 180, 300 deg)
+            wheel_dist = robot.radius * 0.88
+            wheel_len_px = max(4.0, robot.radius * 0.42 * scale)
+            wheel_thick_px = max(2.2, robot.radius * 0.18 * scale)
+            painter.setPen(QPen(QColor("#102027"), 1.0))
+            painter.setBrush(QBrush(QColor("#263238")))
+            for rel_angle in (math.pi / 3.0, math.pi, 5.0 * math.pi / 3.0):
+                phi = robot.theta + rel_angle
+                wx = robot.x + wheel_dist * math.cos(phi)
+                wy = robot.y + wheel_dist * math.sin(phi)
+                w_center = self._transform.world_to_screen(wx, wy)
+                painter.save()
+                painter.translate(w_center)
+                # Wheel rolling tangent is perpendicular to radial phi; on screen +Y is down.
+                painter.rotate(-math.degrees(phi))
+                painter.drawRoundedRect(
+                    QRectF(
+                        -wheel_thick_px / 2.0,
+                        -wheel_len_px / 2.0,
+                        wheel_thick_px,
+                        wheel_len_px,
+                    ),
+                    1.2,
+                    1.2,
+                )
+                painter.restore()
+
             # Robot body
             if is_estop:
                 border_color = QColor("#D32F2F")
@@ -679,19 +706,47 @@ class SimCanvas(QWidget):
             painter.setBrush(QBrush(fill_color))
             painter.drawEllipse(center, r_px, r_px)
 
-            # Body Frame axes (+X_R red, +Y_R green)
+            # Body Frame axes (+X_R red with 'X' label, +Y_R green with 'Y' label)
             if self._debug.body_frame:
-                axis_len = robot.radius * 1.45
+                axis_len = robot.radius * 1.55
+                label_len = axis_len + 0.12
+                cos_t = math.cos(robot.theta)
+                sin_t = math.sin(robot.theta)
+                cos_y = math.cos(robot.theta + math.pi / 2.0)
+                sin_y = math.sin(robot.theta + math.pi / 2.0)
+
                 x_tip = self._transform.world_to_screen(
-                    robot.x + axis_len * math.cos(robot.theta),
-                    robot.y + axis_len * math.sin(robot.theta),
+                    robot.x + axis_len * cos_t,
+                    robot.y + axis_len * sin_t,
                 )
                 y_tip = self._transform.world_to_screen(
-                    robot.x + axis_len * math.cos(robot.theta + math.pi / 2.0),
-                    robot.y + axis_len * math.sin(robot.theta + math.pi / 2.0),
+                    robot.x + axis_len * cos_y,
+                    robot.y + axis_len * sin_y,
                 )
                 _draw_arrow(painter, center, x_tip, QColor("#E53935"), width=2.0, head_len=5.0)
                 _draw_arrow(painter, center, y_tip, QColor("#43A047"), width=2.0, head_len=5.0)
+
+                x_lbl = self._transform.world_to_screen(
+                    robot.x + label_len * cos_t,
+                    robot.y + label_len * sin_t,
+                )
+                y_lbl = self._transform.world_to_screen(
+                    robot.x + label_len * cos_y,
+                    robot.y + label_len * sin_y,
+                )
+                painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
+                painter.setPen(QColor("#C62828"))
+                painter.drawText(
+                    QRectF(x_lbl.x() - 7.0, x_lbl.y() - 7.0, 14.0, 14.0),
+                    Qt.AlignCenter,
+                    "X",
+                )
+                painter.setPen(QColor("#2E7D32"))
+                painter.drawText(
+                    QRectF(y_lbl.x() - 7.0, y_lbl.y() - 7.0, 14.0, 14.0),
+                    Qt.AlignCenter,
+                    "Y",
+                )
 
             # Label: ID + tray count
             painter.setFont(QFont("Segoe UI", 7, QFont.Bold))

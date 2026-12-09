@@ -281,10 +281,13 @@ def test_debug_layer_checkboxes_and_canvas_grab(qapp: QApplication) -> None:
         assert layers.dwa_trajectories is True
         assert layers.body_frame is True
 
-        pixmap = window.canvas.grab()
-        assert not pixmap.isNull()
-        assert pixmap.width() > 0
-        assert pixmap.height() > 0
+        r1 = window.scheduler.get_robot("R1")
+        assert r1 is not None
+        r1.theta = math.pi / 4.0
+        pixmap_on = window.canvas.grab()
+        assert not pixmap_on.isNull()
+        assert pixmap_on.width() > 0
+        assert pixmap_on.height() > 0
 
         for chk in checkboxes:
             chk.setChecked(False)
@@ -295,6 +298,10 @@ def test_debug_layer_checkboxes_and_canvas_grab(qapp: QApplication) -> None:
         assert layers_off.lidar is False
         assert layers_off.dwa_trajectories is False
         assert layers_off.body_frame is False
+
+        pixmap_off = window.canvas.grab()
+        assert not pixmap_off.isNull()
+        assert pixmap_on.toImage() != pixmap_off.toImage()
     finally:
         window.close()
 
