@@ -7,6 +7,7 @@ import numpy as np
 from core import (
     MAX_SERVICE_DISTANCE,
     Chair,
+    Entrance,
     KitchenZone,
     MapAuditReport,
     ParkingZone,
@@ -21,6 +22,7 @@ from core import (
     build_table_preset,
     create_default_map,
     create_perimeter_walls,
+    load_map,
     validate_map,
 )
 from core.map_io import ValidationIssue as MapIOValidationIssue
@@ -39,6 +41,7 @@ def _base_valid_map() -> RestaurantMap:
             pickup_waypoints=[PickupWaypoint("P1", 3.8, 8.0)],
         ),
         tables=[build_table_preset(1, 6.0, 5.0)],
+        entrances=[Entrance("E1", 4.2, 0.2, 1.6, 0.8)],
     )
 
 
@@ -70,10 +73,16 @@ def test_reexports_and_default_map_audit() -> None:
         "parking",
         "pickup",
         "tables",
+        "entrance",
         "reachability",
     ]
     assert all(isinstance(c, ReadinessCheck) and c.status == "PASS" for c in report.checklist)
     assert validate_map(default_map) == []
+
+    loaded_report = audit_map(load_map("config/default_map.json"))
+    assert len(loaded_report.checklist) == 6
+    assert all(c.status == "PASS" for c in loaded_report.checklist)
+    assert loaded_report.issues == []
 
 
 def test_missing_parking_and_missing_pickup_and_no_tables() -> None:
@@ -88,6 +97,7 @@ def test_missing_parking_and_missing_pickup_and_no_tables() -> None:
     assert not report.is_ready
     assert "MISSING_PARKING_ZONE" in _codes(report)
     assert "MISSING_PICKUP_WAYPOINT" in _codes(report)
+    assert "MISSING_ENTRANCE" in _codes(report)
     assert "NO_TABLES" in _codes(report)
     assert report.usable_parking_slots == []
     assert not np.any(report.reachable_mask)
@@ -96,6 +106,7 @@ def test_missing_parking_and_missing_pickup_and_no_tables() -> None:
     assert by_key["parking"].status == "FAIL"
     assert by_key["pickup"].status == "FAIL"
     assert by_key["tables"].status == "WARN"
+    assert by_key["entrance"].status == "FAIL"
     assert by_key["reachability"].status == "FAIL"
 
 
@@ -322,3 +333,67 @@ def test_out_of_bounds_and_chair_overlap() -> None:
 
     chair_overlaps = [i for i in report.issues if i.code == "CHAIR_OVERLAP"]
     assert {i.target for i in chair_overlaps} >= {"table:2", "table:3", "table:4"}
+
+
+def test_entrance_validation_edge_cases() -> None:
+    # 1. DUPLICATE_ENTRANCE_ID, ENTRANCE_TOO_SMALL, OUT_OF_BOUNDS,
+    #    ENTRANCE_OVERLAPS_TABLE, ENTRANCE_OVERLAPS_PARKING, ENTRANCE_IN_OBSTACLE
+    rmap = _base_valid_map()
+    rmap.entrances = [
+        Entrance("E1", 4.2, 0.2, 1.6, 0.8),
+        # Duplicate id, too small, and inside wall[0] + inflated zone (0..0.5)
+        Entrance("E1", 2.0, 0.05, 0.4, 0.3),
+        # Overlaps table 1 (center 6,5 -> bounds 5.4..6.6, 4.4..5.6)
+        Entrance("E_TBL", 5.5, 4.5, 1.0, 1.0),
+        # Overlaps parking zone (1..3, 7..9)
+        Entrance("E_PK", 1.5, 7.5, 1.0, 1.0),
+        # Extends out of bounds
+        Entrance("E_OOB", 9.5, 0.2, 1.0, 0.8),
+    ]
+    report = audit_map(rmap)
+    codes = _codes(report)
+    assert "DUPLICATE_ENTRANCE_ID" in codes
+    assert "ENTRANCE_TOO_SMALL" in codes
+    assert "ENTRANCE_IN_OBSTACLE" in codes
+    assert "ENTRANCE_OVERLAPS_TABLE" in codes
+    assert "ENTRANCE_OVERLAPS_PARKING" in codes
+    assert any(
+        i.code == "OUT_OF_BOUNDS" and i.target == "entrance:E_OOB" for i in report.issues
+    )
+    assert "entrance:E1" in report.unreachable_targets
+    assert not report.is_ready
+    by_key = {c.key: c for c in report.checklist}
+    assert by_key["entrance"].status == "FAIL"
+
+    # 2. UNREACHABLE_ENTRANCE (free cell exists inside entrance, but sealed off by a wall)
+    rmap_unreach = _base_valid_map()
+    rmap_unreach.walls.append(Wall(4.4, 0.2, 0.2, 9.6))  # seals right side
+    rmap_unreach.entrances = [Entrance("E_ISO", 7.0, 0.6, 1.6, 0.8)]
+    rep_unreach = audit_map(rmap_unreach)
+    assert "UNREACHABLE_ENTRANCE" in _codes(rep_unreach)
+    assert "ENTRANCE_IN_OBSTACLE" not in _codes(rep_unreach)
+    assert "entrance:E_ISO" in rep_unreach.unreachable_targets
+    assert {c.key: c for c in rep_unreach.checklist}["reachability"].status == "FAIL"
+
+
+def test_entrance_covers_open_perimeter_doorway_gap() -> None:
+    rmap = _base_valid_map()
+    # Replace bottom wall (0..10, y=0..0.2) with two segments leaving a 2.0m doorway gap (4.0..6.0)
+    rmap.walls = [
+        Wall(0.0, 0.0, 4.0, 0.2),
+        Wall(6.0, 0.0, 4.0, 0.2),
+        rmap.walls[1],
+        rmap.walls[2],
+        rmap.walls[3],
+    ]
+    # Gap of 2.0m on 10m edge = 80% < 90%, so without an entrance covering it -> OPEN_PERIMETER
+    rmap.entrances = [Entrance("E1", 4.2, 5.0, 1.6, 0.8)]  # placed away from bottom edge
+    rep_open = audit_map(rmap)
+    assert "OPEN_PERIMETER" in _codes(rep_open)
+
+    # Place entrance in the doorway gap along y=0.0..0.8 -> covers the bottom edge -> no OPEN_PERIMETER
+    rmap.entrances = [Entrance("E1", 4.0, 0.0, 2.0, 0.8)]
+    rep_covered = audit_map(rmap)
+    assert "OPEN_PERIMETER" not in _codes(rep_covered)
+    assert rep_covered.is_ready
+    assert all(c.status == "PASS" for c in rep_covered.checklist)

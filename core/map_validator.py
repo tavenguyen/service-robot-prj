@@ -12,8 +12,10 @@ import numpy as np
 from core.models import (
     INFLATION_RADIUS,
     MAX_SERVICE_DISTANCE,
+    MIN_ENTRANCE_SIZE,
     PARKING_SLOT_SPACING,
     Chair,
+    Entrance,
     ParkingZone,
     PickupWaypoint,
     Point2D,
@@ -227,7 +229,7 @@ def _merged_interval_coverage(intervals: list[tuple[float, float]]) -> float:
 
 
 def _find_open_perimeter_sides(rmap: RestaurantMap) -> list[str]:
-    """Return names of map edges ('bottom', 'top', 'left', 'right') with < 90% wall coverage."""
+    """Return names of map edges ('bottom', 'top', 'left', 'right') with < 90% wall/entrance coverage."""
     w, h = rmap.width, rmap.height
     band = 0.25
     bottom_iv: list[tuple[float, float]] = []
@@ -235,8 +237,8 @@ def _find_open_perimeter_sides(rmap: RestaurantMap) -> list[str]:
     left_iv: list[tuple[float, float]] = []
     right_iv: list[tuple[float, float]] = []
 
-    for wall in rmap.walls:
-        x0, y0, x1, y1 = wall.bounds
+    for box in (*rmap.walls, *rmap.entrances):
+        x0, y0, x1, y1 = box.bounds
         cx0, cx1 = max(0.0, x0), min(w, x1)
         cy0, cy1 = max(0.0, y0), min(h, y1)
         if cx1 > cx0:
@@ -826,6 +828,166 @@ def _check_chair_overlaps(
                 return
 
 
+def _entrance_cells(
+    entrance: Entrance,
+    rmap: RestaurantMap,
+    rows: int,
+    cols: int,
+) -> list[tuple[int, int]]:
+    """Return grid (row, col) indices whose centers lie inside entrance.bounds."""
+    res = rmap.resolution
+    ex0, ey0, ex1, ey1 = entrance.bounds
+    c0 = max(0, int(math.floor(ex0 / res)))
+    c1 = min(cols, int(math.ceil(ex1 / res)))
+    r0 = max(0, int(math.floor(ey0 / res)))
+    r1 = min(rows, int(math.ceil(ey1 / res)))
+    cells: list[tuple[int, int]] = []
+    for r in range(r0, r1):
+        cy = (r + 0.5) * res
+        if not (ey0 - 1e-9 <= cy <= ey1 + 1e-9):
+            continue
+        for c in range(c0, c1):
+            cx = (c + 0.5) * res
+            if ex0 - 1e-9 <= cx <= ex1 + 1e-9:
+                cells.append((r, c))
+    if not cells:
+        center_cell = _point_to_cell(entrance.center.x, entrance.center.y, rmap, rows, cols)
+        if center_cell is not None:
+            cells.append(center_cell)
+    return cells
+
+
+def _audit_entrances(
+    rmap: RestaurantMap,
+    pz: ParkingZone | None,
+    has_usable_parking: bool,
+    occupied: np.ndarray,
+    reachable_mask: np.ndarray,
+    issues: list[ValidationIssue],
+    unreachable_targets: set[str],
+) -> None:
+    """Validate entrance zones for presence, uniqueness, size, overlaps, and reachability."""
+    entrances = rmap.entrances
+    if not entrances:
+        issues.append(
+            ValidationIssue(
+                severity="ERROR",
+                message="At least one entrance zone is required.",
+                target="entrances",
+                code="MISSING_ENTRANCE",
+                hint="Add at least one entrance zone along the restaurant perimeter.",
+            )
+        )
+        return
+
+    rows, cols = occupied.shape
+    seen_ids: set[str] = set()
+    for entrance in entrances:
+        target = f"entrance:{entrance.id}"
+        loc = entrance.center
+        e_bounds = entrance.bounds
+
+        if entrance.id in seen_ids:
+            issues.append(
+                ValidationIssue(
+                    severity="ERROR",
+                    message=f"Duplicate entrance id '{entrance.id}'.",
+                    target=target,
+                    code="DUPLICATE_ENTRANCE_ID",
+                    hint="Assign a unique id to every entrance zone.",
+                    location=loc,
+                )
+            )
+        seen_ids.add(entrance.id)
+
+        if (
+            entrance.w < MIN_ENTRANCE_SIZE - 1e-9
+            or entrance.h < MIN_ENTRANCE_SIZE - 1e-9
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="WARNING",
+                    message=(
+                        f"Entrance '{entrance.id}' is smaller than MIN_ENTRANCE_SIZE "
+                        f"({MIN_ENTRANCE_SIZE:.2f}m)."
+                    ),
+                    target=target,
+                    code="ENTRANCE_TOO_SMALL",
+                    hint=f"Resize entrance to at least {MIN_ENTRANCE_SIZE:.2f}m x {MIN_ENTRANCE_SIZE:.2f}m.",
+                    location=loc,
+                )
+            )
+
+        ex0, ey0, ex1, ey1 = e_bounds
+        if ex0 < 0.0 or ey0 < 0.0 or ex1 > rmap.width or ey1 > rmap.height:
+            issues.append(
+                ValidationIssue(
+                    severity="WARNING",
+                    message=f"Entrance '{entrance.id}' extends outside map bounds.",
+                    target=target,
+                    code="OUT_OF_BOUNDS",
+                    hint="Move or resize entrance so it stays within [0, width] x [0, height].",
+                    location=loc,
+                )
+            )
+
+        for table in rmap.tables:
+            if _boxes_overlap(e_bounds, table.bounds):
+                issues.append(
+                    ValidationIssue(
+                        severity="ERROR",
+                        message=f"Entrance '{entrance.id}' overlaps Table {table.id}.",
+                        target=target,
+                        code="ENTRANCE_OVERLAPS_TABLE",
+                        hint="Move entrance or table so they do not overlap.",
+                        location=loc,
+                    )
+                )
+
+        if pz is not None and _boxes_overlap(e_bounds, pz.bounds):
+            issues.append(
+                ValidationIssue(
+                    severity="WARNING",
+                    message=f"Entrance '{entrance.id}' overlaps the parking zone.",
+                    target=target,
+                    code="ENTRANCE_OVERLAPS_PARKING",
+                    hint="Move entrance away from the kitchen parking zone.",
+                    location=loc,
+                )
+            )
+
+        cells = _entrance_cells(entrance, rmap, rows, cols)
+        free_cells = [(r, c) for (r, c) in cells if not occupied[r, c]]
+        if not free_cells:
+            issues.append(
+                ValidationIssue(
+                    severity="ERROR",
+                    message=(
+                        f"Entrance '{entrance.id}' has no free navigable cell on the inflated grid."
+                    ),
+                    target=target,
+                    code="ENTRANCE_IN_OBSTACLE",
+                    hint="Ensure the entrance zone is not completely blocked by walls or furniture.",
+                    location=loc,
+                )
+            )
+            unreachable_targets.add(target)
+        elif has_usable_parking and not any(reachable_mask[r, c] for (r, c) in free_cells):
+            issues.append(
+                ValidationIssue(
+                    severity="ERROR",
+                    message=(
+                        f"Entrance '{entrance.id}' is unreachable from the parking zone."
+                    ),
+                    target=target,
+                    code="UNREACHABLE_ENTRANCE",
+                    hint="Open a clear corridor (>= 0.60m wide) from parking to this entrance.",
+                    location=loc,
+                )
+            )
+            unreachable_targets.add(target)
+
+
 def _build_checklist(
     rmap: RestaurantMap,
     issues: list[ValidationIssue],
@@ -834,7 +996,7 @@ def _build_checklist(
     unreachable_targets: frozenset[str],
     free_space_ratio: float,
 ) -> list[ReadinessCheck]:
-    """Construct the 5-item map readiness checklist."""
+    """Construct the 6-item map readiness checklist."""
     # 1. Perimeter
     wall_warns = [
         i
@@ -975,7 +1137,51 @@ def _build_checklist(
             detail=f"{len(rmap.tables)} bàn hợp lệ",
         )
 
-    # 5. Reachability
+    # 5. Entrance
+    entrance_errors = [
+        i
+        for i in issues
+        if i.severity == "ERROR"
+        and i.code
+        in {
+            "MISSING_ENTRANCE",
+            "DUPLICATE_ENTRANCE_ID",
+            "ENTRANCE_OVERLAPS_TABLE",
+            "ENTRANCE_IN_OBSTACLE",
+        }
+    ]
+    entrance_warns = [
+        i
+        for i in issues
+        if i.severity == "WARNING"
+        and (
+            i.code in {"ENTRANCE_TOO_SMALL", "ENTRANCE_OVERLAPS_PARKING"}
+            or (i.code == "OUT_OF_BOUNDS" and i.target.startswith("entrance:"))
+        )
+    ]
+    if entrance_errors:
+        entrance_check = ReadinessCheck(
+            key="entrance",
+            label="Cổng vào nhà hàng",
+            status="FAIL",
+            detail=entrance_errors[0].message,
+        )
+    elif entrance_warns:
+        entrance_check = ReadinessCheck(
+            key="entrance",
+            label="Cổng vào nhà hàng",
+            status="WARN",
+            detail=entrance_warns[0].message,
+        )
+    else:
+        entrance_check = ReadinessCheck(
+            key="entrance",
+            label="Cổng vào nhà hàng",
+            status="PASS",
+            detail=f"{len(rmap.entrances)} cổng vào hợp lệ",
+        )
+
+    # 6. Reachability
     if not usable_slots:
         reach_check = ReadinessCheck(
             key="reachability",
@@ -1001,7 +1207,14 @@ def _build_checklist(
             ),
         )
 
-    return [perimeter_check, parking_check, pickup_check, table_check, reach_check]
+    return [
+        perimeter_check,
+        parking_check,
+        pickup_check,
+        table_check,
+        entrance_check,
+        reach_check,
+    ]
 
 
 def audit_map(rmap: RestaurantMap) -> MapAuditReport:
@@ -1028,6 +1241,9 @@ def audit_map(rmap: RestaurantMap) -> MapAuditReport:
     _audit_walls(rmap, free_space_ratio, issues)
     _audit_pickups(rmap, pz, has_usable_parking, reachable_mask, issues, unreachable_targets)
     _audit_tables(rmap, has_usable_parking, reachable_mask, issues, unreachable_targets)
+    _audit_entrances(
+        rmap, pz, has_usable_parking, occupied, reachable_mask, issues, unreachable_targets
+    )
 
     frozen_unreachable = frozenset(unreachable_targets)
     checklist = _build_checklist(

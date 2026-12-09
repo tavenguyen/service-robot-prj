@@ -21,6 +21,7 @@ from core.models import (
     DEFAULT_RESOLUTION,
     PARKING_SLOT_SPACING,
     Chair,
+    Entrance,
     KitchenZone,
     ParkingZone,
     PickupWaypoint,
@@ -247,6 +248,16 @@ def map_to_dict(rmap: RestaurantMap) -> dict[str, Any]:
             }
             for table in rmap.tables
         ],
+        "entrances": [
+            {
+                "id": entrance.id,
+                "x": _round3(entrance.x),
+                "y": _round3(entrance.y),
+                "w": _round3(entrance.w),
+                "h": _round3(entrance.h),
+            }
+            for entrance in rmap.entrances
+        ],
     }
 
 
@@ -346,6 +357,24 @@ def map_from_dict(data: Mapping[str, Any]) -> RestaurantMap:
         except ValueError as exc:
             raise MapFormatError(f"Invalid {t_ctx}: {exc}") from exc
 
+    entrances: list[Entrance] = []
+    if "entrances" in root:
+        for idx, raw_entrance in enumerate(_as_list(root, "entrances", "map root")):
+            e_ctx = f"entrances[{idx}]"
+            e_map = _as_mapping(raw_entrance, e_ctx)
+            try:
+                entrances.append(
+                    Entrance(
+                        id=_as_str(e_map, "id", e_ctx),
+                        x=_as_float(e_map, "x", e_ctx),
+                        y=_as_float(e_map, "y", e_ctx),
+                        w=_as_float(e_map, "w", e_ctx),
+                        h=_as_float(e_map, "h", e_ctx),
+                    )
+                )
+            except ValueError as exc:
+                raise MapFormatError(f"Invalid {e_ctx}: {exc}") from exc
+
     try:
         return RestaurantMap(
             width=width,
@@ -354,6 +383,7 @@ def map_from_dict(data: Mapping[str, Any]) -> RestaurantMap:
             walls=walls,
             kitchen=KitchenZone(parking_zone=parking_zone, pickup_waypoints=pickup_waypoints),
             tables=tables,
+            entrances=entrances,
         )
     except ValueError as exc:
         raise MapFormatError(f"Invalid map metadata: {exc}") from exc
@@ -446,4 +476,5 @@ def create_default_map() -> RestaurantMap:
         walls=walls,
         kitchen=kitchen,
         tables=tables,
+        entrances=[Entrance("E1", 9.2, 0.2, 1.6, 0.8)],
     )

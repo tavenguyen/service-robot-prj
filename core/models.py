@@ -14,6 +14,7 @@ INFLATION_RADIUS: float = 0.30
 PARKING_SLOT_SPACING: float = 0.65
 DEFAULT_CHAIR_RADIUS: float = 0.20
 MAX_SERVICE_DISTANCE: float = 1.20
+MIN_ENTRANCE_SIZE: float = 0.60
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +161,42 @@ class KitchenZone:
 
 
 @dataclass(slots=True)
+class Entrance:
+    """Rectangular entrance/exit zone defined by bottom-left corner (x, y) and size (w, h)."""
+
+    id: str
+    x: float
+    y: float
+    w: float
+    h: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError(f"Entrance id must be a non-empty string, got {self.id!r}")
+        if self.w <= 0.0 or self.h <= 0.0:
+            raise ValueError(
+                f"Entrance dimensions must be positive, got w={self.w}, h={self.h}"
+            )
+
+    @property
+    def bounds(self) -> tuple[float, float, float, float]:
+        """Return (min_x, min_y, max_x, max_y) bounding box."""
+        return (self.x, self.y, self.x + self.w, self.y + self.h)
+
+    @property
+    def center(self) -> Point2D:
+        """Return the geometric center of the entrance zone."""
+        return Point2D(self.x + self.w / 2.0, self.y + self.h / 2.0)
+
+    def contains_point(self, px: float, py: float, pad: float = 0.0) -> bool:
+        """Return True if (px, py) lies inside the entrance expanded by pad."""
+        return (
+            (self.x - pad) <= px <= (self.x + self.w + pad)
+            and (self.y - pad) <= py <= (self.y + self.h + pad)
+        )
+
+
+@dataclass(slots=True)
 class RestaurantMap:
     """Complete restaurant map specification in the standard robotics frame."""
 
@@ -169,6 +206,7 @@ class RestaurantMap:
     walls: list[Wall] = field(default_factory=list)
     kitchen: KitchenZone = field(default_factory=KitchenZone)
     tables: list[Table] = field(default_factory=list)
+    entrances: list[Entrance] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.width <= 0.0 or self.height <= 0.0:
@@ -193,3 +231,11 @@ class RestaurantMap:
         while f"P{idx}" in existing:
             idx += 1
         return f"P{idx}"
+
+    def next_entrance_id(self) -> str:
+        """Return the next unused entrance ID (e.g. 'E1', 'E2', ...)."""
+        existing = {e.id for e in self.entrances}
+        idx = 1
+        while f"E{idx}" in existing:
+            idx += 1
+        return f"E{idx}"

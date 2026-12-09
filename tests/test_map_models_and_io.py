@@ -11,9 +11,11 @@ from core import (
     DEFAULT_CHAIR_RADIUS,
     INFLATION_RADIUS,
     MAX_SERVICE_DISTANCE,
+    MIN_ENTRANCE_SIZE,
     PARKING_SLOT_SPACING,
     ROBOT_RADIUS,
     Chair,
+    Entrance,
     KitchenZone,
     MapFormatError,
     ParkingZone,
@@ -97,6 +99,26 @@ def test_parking_zone_and_pickup_waypoint_invariants() -> None:
         PickupWaypoint("   ", 1.0, 1.0)
 
 
+def test_entrance_invariants_bounds_center_and_contains_point() -> None:
+    assert MIN_ENTRANCE_SIZE == 0.60
+    with pytest.raises(ValueError):
+        Entrance("", 1.0, 0.2, 1.2, 0.8)
+    with pytest.raises(ValueError):
+        Entrance("   ", 1.0, 0.2, 1.2, 0.8)
+    with pytest.raises(ValueError):
+        Entrance("E1", 1.0, 0.2, 0.0, 0.8)
+    with pytest.raises(ValueError):
+        Entrance("E1", 1.0, 0.2, 1.2, -0.5)
+
+    entrance = Entrance("E1", 9.0, 0.25, 1.5, 0.75)
+    assert entrance.bounds == pytest.approx((9.0, 0.25, 10.5, 1.0))
+    assert entrance.center == Point2D(pytest.approx(9.75), pytest.approx(0.625))
+    assert entrance.contains_point(9.0, 0.25)
+    assert entrance.contains_point(10.5, 1.0)
+    assert not entrance.contains_point(8.8, 0.6)
+    assert entrance.contains_point(8.8, 0.6, pad=0.25)
+
+
 def test_restaurant_map_invariants_clone_and_next_ids() -> None:
     with pytest.raises(ValueError):
         RestaurantMap(width=0.0)
@@ -106,6 +128,12 @@ def test_restaurant_map_invariants_clone_and_next_ids() -> None:
     rmap = create_default_map()
     assert rmap.next_table_id() == 9
     assert rmap.next_pickup_id() == "P3"
+    assert rmap.next_entrance_id() == "E2"
+
+    gap_map = RestaurantMap(
+        entrances=[Entrance("E1", 1.0, 0.2, 1.0, 0.8), Entrance("E3", 3.0, 0.2, 1.0, 0.8)]
+    )
+    assert gap_map.next_entrance_id() == "E2"
 
     cloned = rmap.clone()
     cloned.tables[0].move_by(1.0, 1.0)
@@ -199,9 +227,16 @@ def test_json_round_trip_and_schema_conformance(tmp_path: Path) -> None:
         ],
         "service_waypoint": {"x": 7.0, "y": 10.5},
     }
+    assert raw["entrances"] == [{"id": "E1", "x": 9.2, "y": 0.2, "w": 1.6, "h": 0.8}]
 
     loaded = load_map(target)
     assert map_to_dict(loaded) == map_to_dict(rmap)
+
+    # Backward-compatible load when "entrances" key is absent
+    legacy_payload = map_to_dict(rmap)
+    del legacy_payload["entrances"]
+    legacy_loaded = map_from_dict(legacy_payload)
+    assert legacy_loaded.entrances == []
 
     # None parking_zone round-trip
     no_pz = RestaurantMap(
@@ -231,6 +266,21 @@ def test_map_from_dict_and_load_map_errors(tmp_path: Path) -> None:
     with pytest.raises(MapFormatError):
         map_from_dict(valid2)
 
+    valid3 = map_to_dict(create_default_map())
+    valid3["entrances"] = "not_a_list"
+    with pytest.raises(MapFormatError):
+        map_from_dict(valid3)
+
+    valid4 = map_to_dict(create_default_map())
+    valid4["entrances"] = [{"id": "", "x": 1.0, "y": 0.2, "w": 1.2, "h": 0.8}]
+    with pytest.raises(MapFormatError):
+        map_from_dict(valid4)
+
+    valid5 = map_to_dict(create_default_map())
+    valid5["entrances"] = [{"id": "E1", "x": 1.0, "y": 0.2, "w": 0.0, "h": 0.8}]
+    with pytest.raises(MapFormatError):
+        map_from_dict(valid5)
+
 
 def test_validate_map_errors_and_warnings() -> None:
     # Missing parking zone, no pickups, no tables
@@ -239,6 +289,7 @@ def test_validate_map_errors_and_warnings() -> None:
     severities = {(i.severity, i.target) for i in issues}
     assert ("ERROR", "kitchen.parking_zone") in severities
     assert ("ERROR", "kitchen.pickup_waypoints") in severities
+    assert ("ERROR", "entrances") in severities
     assert ("WARNING", "tables") in severities
 
     # N_max == 0 parking zone + duplicate IDs
@@ -274,6 +325,7 @@ def test_validate_map_errors_and_warnings() -> None:
             pickup_waypoints=[PickupWaypoint("P1", 2.0 + INFLATION_RADIUS - 0.05, 1.0)],
         ),
         tables=[warn_table],
+        entrances=[Entrance("E1", 9.0, 0.2, 1.6, 0.8)],
     )
     warn_issues = validate_map(warn_map)
     # P1 lies in inflated wall[0] -> ERROR (PICKUP_IN_OBSTACLE); all other issues are WARNING
@@ -301,6 +353,8 @@ def test_perimeter_walls_and_default_map_file() -> None:
 
     default_map = create_default_map()
     assert len(default_map.tables) == 8
+    assert len(default_map.entrances) == 1
+    assert default_map.entrances[0] == Entrance("E1", 9.2, 0.2, 1.6, 0.8)
     assert validate_map(default_map) == []
     assert len(compute_parking_slots(default_map.kitchen.parking_zone)) == 24
 
