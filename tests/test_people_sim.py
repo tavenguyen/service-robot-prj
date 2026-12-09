@@ -39,7 +39,7 @@ from core.people_sim import (
     step_roaming_person,
 )
 
-DEFAULT_MAP_PATH = Path(__file__).resolve().parents[1] / "config" / "default_map.json"
+DEFAULT_MAP_PATH = Path(__file__).resolve().parents[1] / "config" / "maps" / "default_map.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,7 +473,7 @@ def test_customer_group_seats_cleanly_on_four_chair_vie_restaurant_table() -> No
     from core.customer_flow import CustomerFlowManager
     from core.occupancy_grid import GlobalOccupancyGrid
 
-    rmap = load_map(Path("config/vie_restaurant.json"))
+    rmap = load_map(Path("config/maps/vie_restaurant.json"))
     grid = GlobalOccupancyGrid(rmap)
     flow = CustomerFlowManager(rmap, grid, rng=np.random.default_rng(7))
     group = flow.spawn_group_for_table(18, group_size=4, entrance_id="E1")

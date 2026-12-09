@@ -35,7 +35,7 @@ from core.models import (
 from core.occupancy_grid import GlobalOccupancyGrid
 from core.omni_robot import OmniRobot
 
-DEFAULT_MAP_PATH = Path(__file__).resolve().parents[1] / "config" / "default_map.json"
+DEFAULT_MAP_PATH = Path(__file__).resolve().parents[1] / "config" / "maps" / "default_map.json"
 
 
 def _build_corridor_map() -> RestaurantMap:

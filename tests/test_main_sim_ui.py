@@ -29,7 +29,7 @@ def qapp() -> QApplication:
 
 def _make_window() -> MainSimWindow:
     return MainSimWindow(
-        Path("config/default_map.json"),
+        Path("config/maps/default_map.json"),
         Path("config/menu.json"),
         auto_start=False,
     )

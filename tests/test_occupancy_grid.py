@@ -30,7 +30,7 @@ from core.occupancy_grid import (
 
 
 def test_global_grid_default_map_shape_dtype_and_inflation() -> None:
-    rmap = load_map("config/default_map.json")
+    rmap = load_map("config/maps/default_map.json")
     grid = GlobalOccupancyGrid(rmap)
 
     assert grid.rows == 140
@@ -52,7 +52,7 @@ def test_global_grid_default_map_shape_dtype_and_inflation() -> None:
 
 
 def test_global_grid_virtual_zones_remain_free() -> None:
-    rmap = load_map("config/default_map.json")
+    rmap = load_map("config/maps/default_map.json")
     grid = GlobalOccupancyGrid(rmap)
 
     # Pickup waypoints, table service waypoints, and entrance centers are virtual zones.

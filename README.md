@@ -16,18 +16,32 @@ uv sync
 
 ---
 
-## 2. Chạy Trình thiết kế Bản đồ (`map_editor.py`)
+## 2. Cấu trúc Thư mục Dữ liệu (`config/`)
 
-Mở ứng dụng với bản đồ mặc định (`config/default_map.json`):
+Thư mục `config/` được phân tách rõ ràng giữa **bản đồ nhà hàng** và **thực đơn**:
+
+```text
+config/
+├── menu.json                   # Thực đơn nhà hàng Việt Nam (26 món, 5 nhóm)
+└── maps/                       # Thư mục chứa toàn bộ file bản đồ (.json)
+    ├── default_map.json        # Bản đồ mặc định (20m x 14m, 8 bàn, 24 ô đỗ)
+    └── vie_restaurant.json     # Bản đồ nhà hàng mẫu lớn (20m x 14m, 26 bàn, 35 ô đỗ)
+```
+
+---
+
+## 3. Chạy Trình thiết kế Bản đồ (`map_editor.py`)
+
+Mở ứng dụng với bản đồ mặc định (`config/maps/default_map.json`):
 
 ```powershell
 uv run python map_editor.py
 ```
 
-Hoặc mở trực tiếp một file bản đồ `.json` cụ thể:
+Hoặc mở trực tiếp một bản đồ có sẵn (ví dụ `vie_restaurant.json`):
 
 ```powershell
-uv run python map_editor.py config/vie_restaurant.json
+uv run python map_editor.py config/maps/vie_restaurant.json
 ```
 
 ### Tính năng chính & Phím tắt trên `map_editor.py`
@@ -42,35 +56,38 @@ uv run python map_editor.py config/vie_restaurant.json
 * **Kiểm tra & Rà soát bản đồ:**
   * Checkbox `Preview Inflation 0.30m`: hiển thị vùng phồng vật cản tĩnh cho A*/Dijkstra.
   * Checkbox `Show Reachability`: tô vùng đi tới được từ `Parking Zone` bằng BFS 8 hướng.
-  * Bảng **Map Readiness & Validation**: kiểm tra 5 tiêu chí đủ yếu tố, cảnh báo 25 edge cases và cho phép bấm vào từng lỗi để nhảy tới đối tượng trên canvas.
+  * Bảng **Map Readiness & Validation**: kiểm tra 6 tiêu chí sẵn sàng, cảnh báo edge cases và cho phép bấm vào từng lỗi để nhảy tới đối tượng trên canvas.
 * **Thao tác nhanh:** `Ctrl+O` (Load JSON), `Ctrl+S` (Save), `Ctrl+Shift+S` (Export JSON), `Ctrl+Z` / `Ctrl+Y` (Undo/Redo), `Ctrl + Scroll` (Zoom).
 
 ---
 
-## 3. Chạy Phần mềm Mô phỏng Chính (`main_sim.py`)
+## 4. Chạy Phần mềm Mô phỏng Chính (`main_sim.py`)
 
-Khởi chạy ứng dụng mô phỏng đa robot thời gian thực ($20\text{ Hz}$) với bản đồ mặc định (`config/default_map.json`) và thực đơn 26 món (`config/menu.json`):
+### Khởi chạy & Load Bản đồ
+* **Chạy với bản đồ mặc định (`config/maps/default_map.json`):**
+  ```powershell
+  uv run python main_sim.py
+  ```
+* **Load trực tiếp bản đồ có sẵn qua dòng lệnh (ví dụ `vie_restaurant.json`):**
+  ```powershell
+  uv run python main_sim.py config/maps/vie_restaurant.json
+  ```
+* **Hoặc load bản đồ ngay trong giao diện:** Chọn menu **`File -> Load Map JSON...`** (phím tắt `Ctrl+O`), chọn bất kỳ file `.json` nào trong thư mục `config/maps/` (hoặc bản đồ bạn tự thiết kế từ `map_editor.py`).
 
-```powershell
-uv run python main_sim.py
-```
-
-Hoặc mở trực tiếp với một file bản đồ `.json` khác (hoặc nạp từ menu `File -> Load Map JSON...` / `Ctrl+O`):
-
-```powershell
-uv run python main_sim.py config/vie_restaurant.json
-```
-
-### Tính năng chính & Điều khiển trên `main_sim.py`
-* **Đặt món trực tiếp trên Canvas (70%):** Click vào bất kỳ bàn nào để mở `OrderDialog` (5 nhóm món từ `config/menu.json` hoặc nút `Random Order` 1-click). Click vào robot để chọn `active_robot`.
-* **6 lớp Debug bật/tắt độc lập:** `Global Grid`, `Local Occupancy Grid` ($8\text{m} \times 8\text{m}$), `Planned Path`, `LiDAR 360°` ($120$ tia), `DWA Trajectories`, `Body Frame` ($X_R$ đỏ / $Y_R$ xanh lá).
-* **Quản lý Đội Robot & Benchmark (30%):** `+ Add Robot` (khóa tại $N_{\max}$), `- Remove Robot` (tự động re-queue đơn), chuyển `A*` $\leftrightarrow$ `Dijkstra` riêng từng robot, đối chiếu `Plan Time (ms)`, `Visited Nodes`, `Distance (m)`.
-* **Chế độ `Manual` (`W/S/A/D/Q/E`):** Bấm nút `Chế độ: Auto / Manual` để lái `active_robot` theo Body Frame (`W/S` tiến/lùi, `A/D` trái/phải, `Q/E` xoay), được bảo vệ bởi lớp `Hard Safety Brake` ($d_{\text{safe}} = 0.33\text{ m}$).
-* **Kịch bản & Điều khiển:** `Auto Customer Flow`, `Auto Random Order` + slider chu kỳ, slider `Roaming People` ($0 - 15$), và cụm nút `Start / Pause / Reset`.
+### Hướng dẫn Sử dụng trên `main_sim.py`
+1. **Đặt món & Chọn Robot (Canvas bên trái — 70%):**
+   * **Click trực tiếp vào bất kỳ bàn nào** (`T1`, `T2`, ...) để mở `OrderDialog` chọn món theo 5 nhóm hoặc bấm **`Random Order`** (1-click). Hệ thống tự động spawn nhóm khách từ cổng `Entrance` đi tới bàn (Hybrid Trigger).
+   * **Click vào robot** (`R1`, `R2`, ...) để chọn làm `active_robot` theo dõi chỉ số hoặc điều khiển tay.
+2. **6 lớp Debug bật/tắt độc lập:** `Global Grid`, `Local Occupancy Grid` ($8\text{m} \times 8\text{m}$), `Planned Path`, `LiDAR 360°` ($120$ tia), `DWA Trajectories`, `Body Frame` (trục `X` đỏ / `Y` xanh lá + 3 bánh xe omni).
+3. **Quản lý Đội Robot & Benchmark (Panel bên phải — 30%):**
+   * `+ Add Robot` (tự khóa tại sức chứa $N_{\max}$ của `parking_zone`), `- Remove Robot` (tự động hoàn trả đơn về hàng đợi).
+   * Đổi thuật toán `A*` $\leftrightarrow$ `Dijkstra` riêng từng robot để đối chiếu `Plan Time (ms)`, `Visited Nodes`, `Distance (m)`.
+   * Chế độ **`Manual`** (`W/S` tiến/lùi, `A/D` trượt trái/phải, `Q/E` xoay theo Body Frame), có lớp bảo vệ `Hard Safety Brake` ($d_{\text{safe}} = 0.33\text{ m}$).
+4. **Kịch bản & Điều khiển:** `Auto Customer Flow`, `Auto Random Order` + slider chu kỳ, slider `Roaming People` ($0 - 15$), và cụm nút **`Start` / `Pause` / `Reset`**.
 
 ---
 
-## 4. Kiểm thử & Kiểm tra mã nguồn
+## 5. Kiểm thử & Kiểm tra mã nguồn
 
 ```powershell
 uv run ruff check core ui tests main_sim.py map_editor.py

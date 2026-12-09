@@ -34,7 +34,7 @@ flowchart LR
 * **Mục tiêu:** Chốt môi trường chạy, dữ liệu JSON mẫu và toàn bộ domain models/enums.
 * **Deliverables (đã xong):**
   * [pyproject.toml](../pyproject.toml), `uv.lock`, `.venv/`
-  * [config/default_map.json](../config/default_map.json), [config/vie_restaurant.json](../config/vie_restaurant.json), [config/menu.json](../config/menu.json) (26 món, 5 nhóm theo [JSON Schemas](reference/json-schemas.md))
+  * [config/maps/default_map.json](../config/maps/default_map.json), [config/maps/vie_restaurant.json](../config/maps/vie_restaurant.json), [config/menu.json](../config/menu.json) (26 món, 5 nhóm theo [JSON Schemas](reference/json-schemas.md))
   * [core/models.py](../core/models.py) (map models + runtime models `MenuItem`, `DishOrder`, `Person`, `CircleObstacle` & 4 enums `RobotState`, `DishStatus`, `PersonState`, `PlannerType`), [core/map_io.py](../core/map_io.py), [core/menu_io.py](../core/menu_io.py), [core/map_validator.py](../core/map_validator.py)
   * [tests/test_menu_and_runtime_models.py](../tests/test_menu_and_runtime_models.py) (**22/22 tests pass**)
 * **Done Criteria:** Load thành công cả `menu.json` và `default_map.json`; các model/enum có validation và unit test.

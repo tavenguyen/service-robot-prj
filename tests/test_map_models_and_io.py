@@ -358,7 +358,7 @@ def test_perimeter_walls_and_default_map_file() -> None:
     assert validate_map(default_map) == []
     assert len(compute_parking_slots(default_map.kitchen.parking_zone)) == 24
 
-    default_path = Path("config/default_map.json")
+    default_path = Path("config/maps/default_map.json")
     assert default_path.is_file()
     loaded = load_map(default_path)
     assert map_to_dict(loaded) == map_to_dict(default_map)

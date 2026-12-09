@@ -55,7 +55,7 @@ from ui.map_editor_canvas import (
     SelectionRef,
 )
 
-DEFAULT_MAP_PATH = Path("config/default_map.json")
+DEFAULT_MAP_PATH = Path("config/maps/default_map.json")
 MAX_UNDO_HISTORY = 50
 
 

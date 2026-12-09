@@ -67,7 +67,7 @@ def _drag_world(
 
 
 def test_load_default_map_summary_and_validation(qapp: QApplication) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         assert len(window.rmap.tables) == 8
         assert len(window.rmap.kitchen.pickup_waypoints) == 2
@@ -80,7 +80,7 @@ def test_load_default_map_summary_and_validation(qapp: QApplication) -> None:
 
 
 def test_canvas_tools_add_wall_table_parking_and_pickup(qapp: QApplication) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         initial_walls = len(window.rmap.walls)
 
@@ -115,7 +115,7 @@ def test_canvas_tools_add_wall_table_parking_and_pickup(qapp: QApplication) -> N
 
 
 def test_undo_and_redo_restore_and_reapply_state(qapp: QApplication) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         initial_walls = len(window.rmap.walls)
 
@@ -146,7 +146,7 @@ def test_undo_and_redo_restore_and_reapply_state(qapp: QApplication) -> None:
 
 
 def test_inspector_edit_updates_table_and_parking_capacity(qapp: QApplication) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         # Select Table 1 and edit its x coordinate via inspector
         window.canvas.select(SelectionRef("table", 0))
@@ -168,7 +168,7 @@ def test_inspector_edit_updates_table_and_parking_capacity(qapp: QApplication) -
 
 
 def test_export_and_load_roundtrip(qapp: QApplication, tmp_path: Path) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         window._select_tool(EditorTool.TABLE)
         _click_world(window, 14.0, 2.5)
@@ -193,7 +193,7 @@ def test_export_and_load_roundtrip(qapp: QApplication, tmp_path: Path) -> None:
 
 
 def test_readiness_checklist_and_badge_on_default_map(qapp: QApplication) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         assert "READY FOR SIMULATION" in window.lbl_readiness_badge.text()
         assert window.chk_reachability.isChecked() is False
@@ -213,7 +213,7 @@ def test_readiness_checklist_and_badge_on_default_map(qapp: QApplication) -> Non
 
 
 def test_blocking_kitchen_door_updates_checklist_and_click_to_focus(qapp: QApplication) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         window.rmap.walls.append(Wall(5.3, 10.1, 0.4, 2.8))
         window._refresh_all()
@@ -248,7 +248,7 @@ def test_blocking_kitchen_door_updates_checklist_and_click_to_focus(qapp: QAppli
 
 
 def test_reachability_overlay_render_and_filter(qapp: QApplication) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         window.chk_reachability.setChecked(True)
         err_idx = window.combo_issue_filter.findData("errors")
@@ -261,7 +261,7 @@ def test_reachability_overlay_render_and_filter(qapp: QApplication) -> None:
 
 
 def test_entrance_tool_inspector_and_roundtrip(qapp: QApplication, tmp_path: Path) -> None:
-    window = MapEditorWindow(Path("config/default_map.json"))
+    window = MapEditorWindow(Path("config/maps/default_map.json"))
     try:
         assert len(window.rmap.entrances) == 1
         assert "Entrances: 1" in window.lbl_counts.text()

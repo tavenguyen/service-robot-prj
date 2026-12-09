@@ -20,7 +20,7 @@ def _get_default_parking_start(rmap: RestaurantMap) -> Point2D:
 
 
 def test_astar_and_dijkstra_default_map_all_targets() -> None:
-    rmap = load_map("config/default_map.json")
+    rmap = load_map("config/maps/default_map.json")
     grid = GlobalOccupancyGrid(rmap)
     start = _get_default_parking_start(rmap)
 
@@ -54,7 +54,7 @@ def test_astar_and_dijkstra_default_map_all_targets() -> None:
 
 
 def test_astar_visits_strictly_fewer_nodes_than_dijkstra_on_long_path() -> None:
-    rmap = load_map("config/default_map.json")
+    rmap = load_map("config/maps/default_map.json")
     grid = GlobalOccupancyGrid(rmap)
     start = _get_default_parking_start(rmap)
     table_8 = next(t for t in rmap.tables if t.id == 8)
@@ -69,7 +69,7 @@ def test_astar_visits_strictly_fewer_nodes_than_dijkstra_on_long_path() -> None:
 
 
 def test_start_snapped_when_in_inflated_obstacle_zone() -> None:
-    rmap = load_map("config/default_map.json")
+    rmap = load_map("config/maps/default_map.json")
     grid = GlobalOccupancyGrid(rmap)
     # Place start inside the inflated zone adjacent to a wall (e.g. near left wall x=0.1, y=5.0)
     inflated_start = Point2D(0.1, 5.0)
@@ -160,7 +160,7 @@ def test_corner_pinch_guard_blocks_diagonal_squeeze() -> None:
 
 
 def test_plan_path_dispatch_and_invalid_algorithm() -> None:
-    rmap = load_map("config/default_map.json")
+    rmap = load_map("config/maps/default_map.json")
     grid = GlobalOccupancyGrid(rmap)
     start = _get_default_parking_start(rmap)
     goal = rmap.tables[0].service_waypoint

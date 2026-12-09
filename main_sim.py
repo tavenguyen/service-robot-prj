@@ -28,7 +28,7 @@ from ui.control_panel import ControlPanel
 from ui.order_dialog import OrderDialog
 from ui.sim_canvas import DebugLayerConfig, SimCanvas
 
-DEFAULT_MAP_PATH = Path("config/default_map.json")
+DEFAULT_MAP_PATH = Path("config/maps/default_map.json")
 DEFAULT_MENU_PATH = Path("config/menu.json")
 SIM_TIMER_INTERVAL_MS = 50
 

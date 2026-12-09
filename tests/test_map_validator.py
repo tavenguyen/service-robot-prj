@@ -79,7 +79,7 @@ def test_reexports_and_default_map_audit() -> None:
     assert all(isinstance(c, ReadinessCheck) and c.status == "PASS" for c in report.checklist)
     assert validate_map(default_map) == []
 
-    loaded_report = audit_map(load_map("config/default_map.json"))
+    loaded_report = audit_map(load_map("config/maps/default_map.json"))
     assert len(loaded_report.checklist) == 6
     assert all(c.status == "PASS" for c in loaded_report.checklist)
     assert loaded_report.issues == []
