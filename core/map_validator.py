@@ -22,6 +22,7 @@ from core.models import (
     RestaurantMap,
     Table,
 )
+from core.occupancy_grid import GlobalOccupancyGrid
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,51 +121,7 @@ def _build_inflated_occupancy_grid(
     inflation_radius: float = INFLATION_RADIUS,
 ) -> np.ndarray:
     """Rasterize walls, tables, and chairs inflated by inflation_radius onto a boolean grid."""
-    res = rmap.resolution
-    cols = max(1, int(round(rmap.width / res)))
-    rows = max(1, int(round(rmap.height / res)))
-    occupied = np.zeros((rows, cols), dtype=bool)
-
-    xs = (np.arange(cols, dtype=np.float64) + 0.5) * res
-    ys = (np.arange(rows, dtype=np.float64) + 0.5) * res
-
-    def _fill_box(bounds: tuple[float, float, float, float]) -> None:
-        ix0 = bounds[0] - inflation_radius
-        iy0 = bounds[1] - inflation_radius
-        ix1 = bounds[2] + inflation_radius
-        iy1 = bounds[3] + inflation_radius
-        c0 = max(0, int(math.floor(ix0 / res)) - 1)
-        c1 = min(cols, int(math.ceil(ix1 / res)) + 1)
-        r0 = max(0, int(math.floor(iy0 / res)) - 1)
-        r1 = min(rows, int(math.ceil(iy1 / res)) + 1)
-        if c0 >= c1 or r0 >= r1:
-            return
-        c_mask = (xs[c0:c1] >= ix0) & (xs[c0:c1] <= ix1)
-        r_mask = (ys[r0:r1] >= iy0) & (ys[r0:r1] <= iy1)
-        occupied[r0:r1, c0:c1] |= r_mask[:, None] & c_mask[None, :]
-
-    def _fill_circle(cx: float, cy: float, radius: float) -> None:
-        eff_r = radius + inflation_radius
-        ix0, iy0 = cx - eff_r, cy - eff_r
-        ix1, iy1 = cx + eff_r, cy + eff_r
-        c0 = max(0, int(math.floor(ix0 / res)) - 1)
-        c1 = min(cols, int(math.ceil(ix1 / res)) + 1)
-        r0 = max(0, int(math.floor(iy0 / res)) - 1)
-        r1 = min(rows, int(math.ceil(iy1 / res)) + 1)
-        if c0 >= c1 or r0 >= r1:
-            return
-        dx = xs[c0:c1][None, :] - cx
-        dy = ys[r0:r1][:, None] - cy
-        occupied[r0:r1, c0:c1] |= (dx * dx + dy * dy) <= (eff_r * eff_r)
-
-    for wall in rmap.walls:
-        _fill_box(wall.bounds)
-    for table in rmap.tables:
-        _fill_box(table.bounds)
-        for chair in table.chairs:
-            _fill_circle(chair.x, chair.y, chair.r)
-
-    return occupied
+    return GlobalOccupancyGrid(rmap, inflation_radius=inflation_radius).occupied_bool_mask()
 
 
 def _point_to_cell(

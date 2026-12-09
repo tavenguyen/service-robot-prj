@@ -18,9 +18,9 @@ flowchart LR
 
 | Phase | Tên giai đoạn | Trạng thái | Tóm tắt hiện trạng |
 | :--- | :--- | :--- | :--- |
-| **Phase 0** | Khởi tạo & Dữ liệu chuẩn | `In Progress` (~75%) | Đã có `uv`/`pyproject.toml`, map JSON, map models & validator; còn thiếu `config/menu.json` và runtime models. |
+| **Phase 0** | Khởi tạo & Dữ liệu chuẩn | `Done` (100%) | Hoàn thiện `config/menu.json` (26 món, 5 nhóm), `core/menu_io.py`, runtime models & enums trong `core/models.py` + **22/22 unit tests pass**. |
 | **Phase 1** | Trình thiết kế Bản đồ (`map_editor.py`) | `Done` (100%) | Hoàn thiện toàn bộ tính năng vẽ/validate/JSON + **34/34 unit tests pass**. |
-| **Phase 2** | Lưới, LiDAR & Quy hoạch Toàn cục | `Not Started` | Chưa tạo `occupancy_grid.py`, `lidar.py`, `global_planners.py`. |
+| **Phase 2** | Lưới, LiDAR & Quy hoạch Toàn cục | `Done` (100%) | Hoàn thiện `core/occupancy_grid.py`, `core/lidar.py`, `core/global_planners.py` + đồng bộ `map_validator.py` + **19/19 unit tests pass**. |
 | **Phase 3** | Động học, Omni-DWA & An toàn | `Not Started` | Chưa tạo `omni_robot.py`, `dwa_planner.py`. |
 | **Phase 4** | Điều phối Đa Robot & Nhà bếp | `Not Started` | Chưa tạo `task_scheduler.py`. |
 | **Phase 5** | Giao diện Mô phỏng Chính (`main_sim.py`) | `Not Started` | Chưa tạo `sim_canvas.py`, `order_dialog.py`, `control_panel.py`, `main_sim.py`. |
@@ -30,15 +30,13 @@ flowchart LR
 
 ## Chi tiết Từng Giai đoạn
 
-### Phase 0: Khởi tạo & Dữ liệu chuẩn (`In Progress`)
+### Phase 0: Khởi tạo & Dữ liệu chuẩn (`Done`)
 * **Mục tiêu:** Chốt môi trường chạy, dữ liệu JSON mẫu và toàn bộ domain models/enums.
-* **Đã hoàn thành:**
+* **Deliverables (đã xong):**
   * [pyproject.toml](../pyproject.toml), `uv.lock`, `.venv/`
-  * [config/default_map.json](../config/default_map.json), [config/vie_restaurant.json](../config/vie_restaurant.json)
-  * [core/models.py](../core/models.py) (map models: `Wall`, `Chair`, `Table`, `ParkingZone`, `PickupWaypoint`, `KitchenZone`, `Entrance`, `RestaurantMap`), [core/map_io.py](../core/map_io.py), [core/map_validator.py](../core/map_validator.py)
-* **Còn cần làm:**
-  * Tạo `config/menu.json` gồm 26 món (5 nhóm) theo [JSON Schemas](reference/json-schemas.md).
-  * Bổ sung `DishOrder`, `Person`, `RobotState` (9 trạng thái) và `DishStatus` (6 trạng thái) vào `core/models.py` theo [State Machine Reference](reference/state-machine-and-api.md).
+  * [config/default_map.json](../config/default_map.json), [config/vie_restaurant.json](../config/vie_restaurant.json), [config/menu.json](../config/menu.json) (26 món, 5 nhóm theo [JSON Schemas](reference/json-schemas.md))
+  * [core/models.py](../core/models.py) (map models + runtime models `MenuItem`, `DishOrder`, `Person`, `CircleObstacle` & 4 enums `RobotState`, `DishStatus`, `PersonState`, `PlannerType`), [core/map_io.py](../core/map_io.py), [core/menu_io.py](../core/menu_io.py), [core/map_validator.py](../core/map_validator.py)
+  * [tests/test_menu_and_runtime_models.py](../tests/test_menu_and_runtime_models.py) (**22/22 tests pass**)
 * **Done Criteria:** Load thành công cả `menu.json` và `default_map.json`; các model/enum có validation và unit test.
 
 ---
@@ -50,14 +48,14 @@ flowchart LR
 
 ---
 
-### Phase 2: Lưới, LiDAR & Quy hoạch Toàn cục (`Not Started`)
+### Phase 2: Lưới, LiDAR & Quy hoạch Toàn cục (`Done`)
 * **Mục tiêu:** Xây dựng tầng nhận thức không gian và tìm đường toàn cục trên bản đồ lưới.
-* **Deliverables:** `core/occupancy_grid.py`, `core/lidar.py`, `core/global_planners.py`.
-* **Công việc chính:**
-  * `Global Static Occupancy Grid` ($200 \times 140$ ô, $0.1\text{m/ô}$, inflate $0.30\text{m}$) và `Local Occupancy Grid` ($80 \times 80$ ô, $8.0\text{m} \times 8.0\text{m}$ quanh robot).
-  * `LiDAR 360°`: 120 tia ($3^\circ$), $R_{\max} = 4.0\text{m}$, nhiễu $\mathcal{N}(0, 0.01^2)$, quét 4 lớp vật cản vật lý, xuyên vùng ảo.
-  * `A*` (Euclidean) và `Dijkstra` ($h = 0$) 8 hướng, tự tìm free cell gần nhất làm Start Node khi robot lẹm vùng inflate, trả về `Plan Time (ms)` và `Visited Nodes`.
-* **Done Criteria:** A* và Dijkstra tìm được đường đi hợp lệ trên `default_map.json`; A* có số node duyệt ít hơn Dijkstra; unit test pass.
+* **Deliverables (đã xong):** [core/occupancy_grid.py](../core/occupancy_grid.py), [core/lidar.py](../core/lidar.py), [core/global_planners.py](../core/global_planners.py), [core/map_validator.py](../core/map_validator.py) (dùng chung `GlobalOccupancyGrid`), `tests/test_occupancy_grid.py`, `tests/test_lidar.py`, `tests/test_global_planners.py`.
+* **Công việc chính (đã hoàn thành):**
+  * `GlobalOccupancyGrid` ($200 \times 140$ ô, $0.1\text{m/ô}$, inflate $0.30\text{m}$, `find_nearest_free_cell`) và `LocalOccupancyGrid` ($80 \times 80$ ô, $8.0\text{m} \times 8.0\text{m}$ World Frame quanh robot).
+  * `LiDAR 360°` (`Lidar2D`, `LidarScan`): 120 tia ($3^\circ$), $R_{\max} = 4.0\text{m}$, nhiễu $\mathcal{N}(0, 0.01^2)$, quét 4 lớp vật cản vật lý, xuyên vùng ảo và khách đang ngồi.
+  * `A*` (Euclidean) và `Dijkstra` ($h = 0$) 8 hướng với corner-pinch guard, tự tìm free cell gần nhất làm Start Node khi robot lẹm vùng inflate, trả về `PlanResult` (`Plan Time (ms)`, `Visited Nodes`, `Path Length (m)`).
+* **Done Criteria:** A* và Dijkstra tìm được đường đi hợp lệ trên `default_map.json`; A* có số node duyệt ít hơn Dijkstra (`3050` vs `17959` nodes tới Table 8, cùng `14.861m`); **19/19 tests pass** (tổng suite **75/75 tests pass**).
 
 ---
 
