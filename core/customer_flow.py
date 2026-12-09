@@ -174,7 +174,13 @@ class CustomerFlowManager:
         chair_pt = Point2D(chair.x, chair.y)
 
         plan = plan_astar(self.global_grid, start, chair_pt, snap_goal_to_free=True)
-        path = list(plan.path)
+        if plan.success and plan.path:
+            path = list(plan.path)
+        else:
+            sw = table.service_waypoint
+            sw_plan = plan_astar(self.global_grid, start, sw, snap_goal_to_free=True)
+            path = list(sw_plan.path) if sw_plan.success and sw_plan.path else [sw]
+            path.extend(self._table_perimeter_approach(table, path[-1], chair_pt))
         if not path or path[-1].distance_to(chair_pt) > 1e-6:
             path.append(chair_pt)
 
@@ -199,6 +205,32 @@ class CustomerFlowManager:
         )
         group.members.append(person)
         return person
+
+    @staticmethod
+    def _table_perimeter_approach(
+        table: Table,
+        from_pt: Point2D,
+        to_pt: Point2D,
+    ) -> list[Point2D]:
+        """Add an outside corner waypoint if the segment crosses the table AABB."""
+        pad = 0.45
+        x0, y0, x1, y1 = table.bounds
+        px0, py0, px1, py1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
+        if not (min(from_pt.x, to_pt.x) < x1 and max(from_pt.x, to_pt.x) > x0):
+            return []
+        if not (min(from_pt.y, to_pt.y) < y1 and max(from_pt.y, to_pt.y) > y0):
+            return []
+        corners = [
+            Point2D(px0, py0),
+            Point2D(px0, py1),
+            Point2D(px1, py0),
+            Point2D(px1, py1),
+        ]
+        best_corner = min(
+            corners,
+            key=lambda c: from_pt.distance_to(c) + c.distance_to(to_pt),
+        )
+        return [best_corner]
 
     def _nearest_entrance_to_table(self, table_id: int) -> Entrance | None:
         """Return the Entrance whose center is closest to the target table's center."""
@@ -297,7 +329,22 @@ class CustomerFlowManager:
                                 exit_target,
                                 snap_goal_to_free=True,
                             )
-                            path = list(plan.path)
+                            if plan.success and plan.path:
+                                path = list(plan.path)
+                            elif table is not None:
+                                sw = table.service_waypoint
+                                sw_plan = plan_astar(
+                                    self.global_grid,
+                                    sw,
+                                    exit_target,
+                                    snap_goal_to_free=True,
+                                )
+                                path = self._table_perimeter_approach(table, member.position, sw)
+                                path.append(sw)
+                                if sw_plan.success and sw_plan.path:
+                                    path.extend(sw_plan.path)
+                            else:
+                                path = []
                             if not path or path[-1].distance_to(exit_target) > 1e-6:
                                 path.append(exit_target)
                             member.path = path

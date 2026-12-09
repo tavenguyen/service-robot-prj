@@ -467,3 +467,26 @@ def test_step_customer_person_static_fallback_and_step_all_people_states() -> No
     assert exiting.y > 11.3
     # Roaming person moved
     assert math.hypot(roamer.x - 10.0, roamer.y - 2.5) > 0.0
+
+
+def test_customer_group_seats_cleanly_on_four_chair_vie_restaurant_table() -> None:
+    from core.customer_flow import CustomerFlowManager
+    from core.occupancy_grid import GlobalOccupancyGrid
+
+    rmap = load_map(Path("config/vie_restaurant.json"))
+    grid = GlobalOccupancyGrid(rmap)
+    flow = CustomerFlowManager(rmap, grid, rng=np.random.default_rng(7))
+    group = flow.spawn_group_for_table(18, group_size=4, entrance_id="E1")
+    assert group is not None
+
+    for _ in range(800):
+        step_all_people(flow.active_people(), SIM_DT, rmap)
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: False)
+        if not group.pending_spawns and all(
+            m.state == PersonState.SEATED_WAITING for m in group.members
+        ):
+            break
+
+    assert not group.pending_spawns
+    assert len(group.members) == 4
+    assert all(m.state == PersonState.SEATED_WAITING for m in group.members)

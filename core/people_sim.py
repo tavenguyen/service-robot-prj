@@ -459,14 +459,28 @@ def step_customer_person(
     des_vx = goal_ux * step_speed
     des_vy = goal_uy * step_speed
 
-    rep_vx, rep_vy = _compute_social_force(
-        person,
-        goal_ux,
-        goal_uy,
-        step_speed,
-        other_people,
-        robots,
+    final_goal = person.path[-1]
+    dist_to_final = math.hypot(final_goal.x - person.x, final_goal.y - person.y)
+    is_final_chair_approach = (
+        person.state == PersonState.ENTERING
+        and ignore_chair_pos is not None
+        and len(person.path) == 1
+        and math.hypot(final_goal.x - ignore_chair_pos[0], final_goal.y - ignore_chair_pos[1])
+        <= IGNORE_CHAIR_TOLERANCE
+        and dist_to_final <= 1.8
     )
+
+    if is_final_chair_approach:
+        rep_vx, rep_vy = 0.0, 0.0
+    else:
+        rep_vx, rep_vy = _compute_social_force(
+            person,
+            goal_ux,
+            goal_uy,
+            step_speed,
+            other_people,
+            robots,
+        )
 
     vx = des_vx + rep_vx
     vy = des_vy + rep_vy
@@ -477,6 +491,20 @@ def step_customer_person(
         vy *= scale
 
     def _is_step_allowed(cx: float, cy: float) -> bool:
+        if is_final_chair_approach:
+            # On final seating approach, only enforce map bounds and walls so the customer
+            # (R=0.25m) can step onto a chair placed 0.20m from the table edge / next chair.
+            if (
+                cx < person.radius
+                or cx > rmap.width - person.radius
+                or cy < person.radius
+                or cy > rmap.height - person.radius
+            ):
+                return False
+            return not any(
+                _circle_intersects_aabb(cx, cy, person.radius, wall.bounds)
+                for wall in rmap.walls
+            )
         if not _collides_static(cx, cy, person.radius, rmap, ignore_chair_pos=ignore_chair_pos):
             return True
         cur_clear = _min_static_clearance(
