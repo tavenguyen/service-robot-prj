@@ -598,3 +598,25 @@ def test_crowded_parking_20_robots_return_without_piling_up() -> None:
         assert r.assigned_parking_slot is not None
         res = sched._replan_for_current_state(r)
         assert res is None or res.success
+
+
+def test_stuck_recovery_prefers_open_direction_away_from_wall_and_blocker() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(205))
+
+    # Place r2 near the bottom-left wall/T3 corner with r1 blocking above-right.
+    r1 = sched.add_robot()
+    r2 = sched.add_robot()
+    assert r1 is not None and r2 is not None
+
+    r1.state = RobotState.DELIVERING_FOOD
+    r1.x, r1.y = 3.0, 2.2
+    r2.state = RobotState.MOVING_TO_TABLE_ORDER
+    r2.x, r2.y, r2.theta = 2.6, 1.8, 0.0
+    r2.update_perception(sched.lidar, other_robots=[r1], add_noise=False)
+
+    vx_rec, vy_rec, _ = sched._compute_stuck_recovery_velocity(r2, [r1])
+    assert math.hypot(vx_rec, vy_rec) > 0.3
+    # Should move away from r1 (3.0, 2.2), not toward r1.
+    assert vx_rec <= 0.0 or vy_rec <= 0.0

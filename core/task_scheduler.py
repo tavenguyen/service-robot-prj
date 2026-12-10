@@ -366,9 +366,9 @@ class TaskScheduler:
         self,
         robot: OmniRobot,
         *,
-        extra_clearance: float = 0.08,
+        extra_clearance: float = 0.14,
     ) -> GlobalOccupancyGrid:
-        """Build a planning grid that also treats other stationary robots as obstacles."""
+        """Build a planning grid that also treats other stationary/stuck robots as obstacles."""
         stationary_circles: list[tuple[float, float, float]] = []
         for other in self.robots:
             if other is robot:
@@ -391,7 +391,8 @@ class TaskScheduler:
                     math.hypot(other.vx, other.vy) <= 0.05 or other.stuck_replan_count > 0
                 )
             if is_stationary:
-                stationary_circles.append((other.x, other.y, other.radius + extra_clearance))
+                pad = max(extra_clearance, 0.20) if other.stuck_replan_count > 0 else extra_clearance
+                stationary_circles.append((other.x, other.y, other.radius + pad))
         return self.global_grid.with_extra_circles(stationary_circles)
 
     def _plan_robot_to(self, robot: OmniRobot, target: Point2D) -> PlanResult:
@@ -489,7 +490,7 @@ class TaskScheduler:
         robot: OmniRobot,
         other_robots: Sequence[OmniRobot],
     ) -> tuple[float, float, float]:
-        """Compute a short back-off / yield velocity to break narrow-space deadlocks."""
+        """Pick an open-space back-off / yield direction using LiDAR and nearby robots."""
         my_prio = get_robot_priority(robot.state)
         detect_range = self.dwa_planner.config.headon_detect_range
         blocker: OmniRobot | None = None
@@ -507,22 +508,50 @@ class TaskScheduler:
                 best_dist = dist
                 blocker = other
 
+        away_ux, away_uy = -math.cos(robot.theta), -math.sin(robot.theta)
         if blocker is not None:
             away_x = robot.x - blocker.x
             away_y = robot.y - blocker.y
             norm = math.hypot(away_x, away_y)
             if norm > 1e-6:
-                ux = away_x / norm
-                uy = away_y / norm
-                # Slight right-hand lateral bias to step aside while backing away.
-                right_x = uy
-                right_y = -ux
-                vx_w = 0.35 * (0.8 * ux + 0.6 * right_x)
-                vy_w = 0.35 * (0.8 * uy + 0.6 * right_y)
-                vx_b, vy_b = world_to_body_velocity(vx_w, vy_w, robot.theta)
-                return (vx_b, vy_b, 0.0)
+                away_ux = away_x / norm
+                away_uy = away_y / norm
 
-        return (-0.25, 0.0, 0.3)
+        scan_pts = (
+            robot.last_scan.hit_points
+            if robot.last_scan is not None and robot.last_scan.hit_points.size > 0
+            else None
+        )
+        best_score = -math.inf
+        best_ux, best_uy = away_ux, away_uy
+        probe_dist = 0.35
+
+        for k in range(8):
+            ang = k * (math.pi / 4.0)
+            ux = math.cos(ang)
+            uy = math.sin(ang)
+            px = robot.x + ux * probe_dist
+            py = robot.y + uy * probe_dist
+
+            min_clear = 2.0
+            if scan_pts is not None:
+                d_pts = float(np.min(np.hypot(scan_pts[:, 0] - px, scan_pts[:, 1] - py)))
+                min_clear = min(min_clear, d_pts)
+            for other in other_robots:
+                d_other = math.hypot(other.x - px, other.y - py) - other.radius
+                if d_other < min_clear:
+                    min_clear = d_other
+
+            away_dot = ux * away_ux + uy * away_uy
+            score = min_clear + 0.25 * away_dot
+            if score > best_score:
+                best_score = score
+                best_ux, best_uy = ux, uy
+
+        vx_w = 0.40 * best_ux
+        vy_w = 0.40 * best_uy
+        vx_b, vy_b = world_to_body_velocity(vx_w, vy_w, robot.theta)
+        return (vx_b, vy_b, 0.0)
 
     def set_robot_manual_mode(self, robot_id: str, manual: bool) -> None:
         """Toggle MANUAL_OVERRIDE for a robot; replan immediately when returning to Auto."""
@@ -1145,7 +1174,19 @@ class TaskScheduler:
                     if robot.recovery_timer <= 0.0:
                         self._replan_for_current_state(robot)
                 else:
-                    if self._update_stuck_detector(robot, dt):
+                    near_target_wp = (
+                        robot.state in (RobotState.MOVING_TO_TABLE_ORDER, RobotState.DELIVERING_FOOD)
+                        and robot.target_table_id in self._tables_by_id
+                        and robot.position.distance_to(
+                            self._tables_by_id[robot.target_table_id].service_waypoint
+                        )
+                        <= WAYPOINT_BLOCKED_RADIUS
+                    )
+                    if (
+                        robot.waypoint_blocked_timer <= 0.0
+                        and not near_target_wp
+                        and self._update_stuck_detector(robot, dt)
+                    ):
                         self._replan_for_current_state(robot)
                         if robot.stuck_replan_count >= STUCK_MAX_REPLANS_BEFORE_RECOVERY:
                             robot.recovery_timer = STUCK_RECOVERY_DURATION
