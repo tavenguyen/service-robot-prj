@@ -1073,6 +1073,7 @@ class TaskScheduler:
         tables_to_auto_order = self.customer_flow.step(
             dt,
             table_ready_to_eat=self._is_table_ready_to_eat,
+            robots=self.robots,
         )
         for tid in tables_to_auto_order:
             self.place_random_order(tid, spawn_customer_if_empty=False)

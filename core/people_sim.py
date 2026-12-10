@@ -738,7 +738,19 @@ def step_customer_person(
             else:
                 cross_rep = des_vx * rep_vy - des_vy * rep_vx
                 sign_pref = 1.0 if cross_rep >= 0.0 else -1.0
-            for deg in (35.0, 65.0, 95.0, 125.0):
+            cur_r_clear_now = (
+                _min_robot_clearance(
+                    person.x, person.y, person.radius, robots, CUSTOMER_ROBOT_CLEARANCE
+                )
+                if enforce_robot_clearance
+                else 1.0
+            )
+            angles = (
+                (35.0, 65.0, 95.0, 125.0, 150.0, 180.0)
+                if (person.stuck_timer >= 0.4 or cur_r_clear_now < 0.0)
+                else (35.0, 65.0, 95.0, 125.0)
+            )
+            for deg in angles:
                 for sign in (sign_pref, -sign_pref):
                     ang = des_angle + sign * math.radians(deg)
                     svx = step_speed * math.cos(ang)

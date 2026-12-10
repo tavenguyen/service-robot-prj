@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -18,6 +19,9 @@ from core.models import (
     CUSTOMER_STAGGER_MAX,
     CUSTOMER_STAGGER_MIN,
     PERSON_RADIUS,
+    PERSON_STUCK_PROGRESS_DIST,
+    PERSON_STUCK_TIMEOUT,
+    ROBOT_RADIUS,
     Chair,
     Entrance,
     Person,
@@ -289,11 +293,89 @@ class CustomerFlowManager:
             key=lambda e: math.hypot(e.center.x - tx, e.center.y - ty),
         )
 
+    @staticmethod
+    def _update_member_stuck(member: Person, dt: float) -> bool:
+        """Track translation progress for a moving customer; return True at PERSON_STUCK_TIMEOUT."""
+        if member.stuck_anchor_x is None or member.stuck_anchor_y is None:
+            member.stuck_anchor_x = member.x
+            member.stuck_anchor_y = member.y
+            member.stuck_timer = 0.0
+            return False
+
+        moved = math.hypot(member.x - member.stuck_anchor_x, member.y - member.stuck_anchor_y)
+        if moved >= PERSON_STUCK_PROGRESS_DIST:
+            member.stuck_anchor_x = member.x
+            member.stuck_anchor_y = member.y
+            member.stuck_timer = 0.0
+            return False
+
+        member.stuck_timer += dt
+        if member.stuck_timer >= PERSON_STUCK_TIMEOUT:
+            member.stuck_timer = 0.0
+            return True
+        return False
+
+    def _replan_blocked_member(
+        self,
+        group: CustomerGroup,
+        member: Person,
+        robots: Sequence[Any],
+    ) -> None:
+        """Replan a stuck customer's A* path around blocking robots to find an alternate route."""
+        goal: Point2D | None = None
+        if member.state == PersonState.ENTERING:
+            table = self._tables_by_id.get(group.table_id)
+            if (
+                table is not None
+                and member.chair_index is not None
+                and 0 <= member.chair_index < len(table.chairs)
+            ):
+                chair = table.chairs[member.chair_index]
+                goal = Point2D(chair.x, chair.y)
+        elif member.state == PersonState.EXITING:
+            exit_entrance = self._entrances_by_id.get(group.entrance_id)
+            if exit_entrance is not None:
+                goal = exit_entrance.center
+
+        if goal is None:
+            return
+
+        circles_wide: list[tuple[float, float, float]] = []
+        circles_tight: list[tuple[float, float, float]] = []
+        for r in robots:
+            rx = float(r.x)
+            ry = float(r.y)
+            if math.hypot(rx - goal.x, ry - goal.y) <= 0.35:
+                continue
+            rad = float(getattr(r, "radius", ROBOT_RADIUS))
+            circles_wide.append((rx, ry, rad + 0.18))
+            circles_tight.append((rx, ry, rad + 0.05))
+
+        grid_wide = (
+            self.global_grid.with_extra_circles(circles_wide)
+            if circles_wide
+            else self.global_grid
+        )
+        plan = plan_astar(grid_wide, member.position, goal, snap_goal_to_free=True)
+        if not plan.success and circles_tight:
+            grid_tight = self.global_grid.with_extra_circles(circles_tight)
+            plan = plan_astar(grid_tight, member.position, goal, snap_goal_to_free=True)
+
+        if plan.success and plan.path:
+            path = list(plan.path)
+            if path[-1].distance_to(goal) > 1e-6:
+                path.append(goal)
+            member.path = path
+            member.stuck_anchor_x = member.x
+            member.stuck_anchor_y = member.y
+            member.stuck_timer = 0.0
+
     def step(
         self,
         dt: float,
         *,
         table_ready_to_eat: Callable[[int], bool],
+        robots: Sequence[Any] = (),
     ) -> list[int]:
         """Advance all customer groups by dt seconds and return tables to auto-order."""
         _require_non_negative_finite(dt, "dt")
@@ -333,7 +415,12 @@ class CustomerFlowManager:
                         member.vx = 0.0
                         member.vy = 0.0
                         member.path.clear()
+                        member.stuck_timer = 0.0
+                        member.stuck_anchor_x = None
+                        member.stuck_anchor_y = None
                         member.state = PersonState.SEATED_WAITING
+                    elif dt > 0.0 and self._update_member_stuck(member, dt):
+                        self._replan_blocked_member(group, member, robots)
                 elif not member.path:
                     member.vx = 0.0
                     member.vy = 0.0
@@ -426,6 +513,11 @@ class CustomerFlowManager:
                         member.vx = 0.0
                         member.vy = 0.0
                         member.path.clear()
+                        member.stuck_timer = 0.0
+                        member.stuck_anchor_x = None
+                        member.stuck_anchor_y = None
+                    elif dt > 0.0 and self._update_member_stuck(member, dt):
+                        self._replan_blocked_member(group, member, robots)
                 if all(member.state == PersonState.EXITED for member in group.members):
                     self.groups.pop(group.group_id, None)
                     self.table_to_group.pop(group.table_id, None)

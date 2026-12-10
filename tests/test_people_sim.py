@@ -608,3 +608,38 @@ def test_customer_headon_avoidance_is_smooth_without_sign_flip_oscillation() -> 
     sign_flips = max(0, len(vy_signs) - 1)
     assert sign_flips <= 2
     assert customer.x > 11.8
+
+
+def test_customer_replans_around_robot_blocking_narrow_aisle() -> None:
+    from core.customer_flow import CustomerFlowManager
+    from core.occupancy_grid import GlobalOccupancyGrid
+
+    rmap = load_map(Path("config/maps/vie_restaurant.json"))
+    grid = GlobalOccupancyGrid(rmap)
+    flow = CustomerFlowManager(rmap, grid, rng=np.random.default_rng(305))
+
+    # Spawn a 1-person group at T20 and let them finish eating.
+    grp = flow.spawn_group_for_table(20, group_size=1, entrance_id="E1", eating_time=0.1)
+    assert grp is not None
+    for _ in range(400):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: True)
+        step_all_people(flow.active_people(), SIM_DT, rmap)
+        if grp.is_exiting:
+            break
+    assert grp.is_exiting
+    member = grp.members[0]
+
+    # Place a stationary robot blocking the narrow aisle on the right side of T20 (x=13.7, y=2.6).
+    blocker = _MockRobot(x=13.7, y=2.6, radius=ROBOT_RADIUS)
+    # Force member into that blocked right-side aisle heading down toward the blocker.
+    member.x, member.y = 13.7, 3.3
+    member.path = [Point2D(13.7, 2.0), Point2D(10.5, 0.8)]
+
+    for _ in range(600):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: True, robots=[blocker])
+        step_all_people(flow.active_people(), SIM_DT, rmap, robots=[blocker])
+        if not flow.is_table_occupied(20):
+            break
+
+    assert not flow.is_table_occupied(20)
+    assert member.state == PersonState.EXITED

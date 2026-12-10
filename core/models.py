@@ -49,6 +49,8 @@ CUSTOMER_STAGGER_MIN: float = 0.6
 CUSTOMER_STAGGER_MAX: float = 0.9
 CUSTOMER_EATING_TIME_MIN: float = 8.0
 CUSTOMER_EATING_TIME_MAX: float = 15.0
+PERSON_STUCK_PROGRESS_DIST: float = 0.12
+PERSON_STUCK_TIMEOUT: float = 1.0
 
 
 class RobotState(str, Enum):
@@ -437,6 +439,9 @@ class Person:
     eating_time: float = 0.0
     remaining_eating_time: float = 0.0
     path: list[Point2D] = field(default_factory=list)
+    stuck_timer: float = 0.0
+    stuck_anchor_x: float | None = None
+    stuck_anchor_y: float | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.id, "Person.id")
