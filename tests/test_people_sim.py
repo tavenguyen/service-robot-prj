@@ -681,3 +681,53 @@ def test_stuck_customer_can_squeeze_between_t16_and_t17_chairs() -> None:
     assert crossed_t16_t17_gap
     assert not flow.is_table_occupied(16)
     assert member.state == PersonState.EXITED
+
+
+def test_customer_escapes_headon_robot_between_seated_tables_t13_t14() -> None:
+    from core.customer_flow import CustomerFlowManager
+    from core.occupancy_grid import GlobalOccupancyGrid
+
+    rmap = load_map(Path("config/maps/vie_restaurant.json"))
+    grid = GlobalOccupancyGrid(rmap)
+    flow = CustomerFlowManager(rmap, grid, rng=np.random.default_rng(307))
+
+    # Seat customers on T13 and T14 so purple seated people flank the T13-T14 gap.
+    t13_grp = flow.spawn_group_for_table(13, group_size=3, entrance_id="E1", eating_time=20.0)
+    t14_grp = flow.spawn_group_for_table(14, group_size=2, entrance_id="E1", eating_time=20.0)
+    assert t13_grp is not None and t14_grp is not None
+    for _ in range(800):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: False)
+        step_all_people(flow.active_people(), SIM_DT, rmap)
+        if (
+            not t13_grp.pending_spawns
+            and not t14_grp.pending_spawns
+            and all(m.state == PersonState.SEATED_WAITING for m in t13_grp.members)
+            and all(m.state == PersonState.SEATED_WAITING for m in t14_grp.members)
+        ):
+            break
+
+    # Spawn a new ENTERING customer heading to T13's 4th chair, blocked right above by R35.
+    t13 = next(t for t in rmap.tables if t.id == 13)
+    c4 = t13.chairs[3]
+    ent = Person(
+        id="CUST_T13_4",
+        x=6.6,
+        y=3.6,
+        radius=PERSON_RADIUS,
+        speed=0.65,
+        state=PersonState.ENTERING,
+        target_table_id=13,
+        chair_index=3,
+        path=[Point2D(6.5, 4.3), Point2D(c4.x, c4.y)],
+    )
+    # Attach to t13_grp so CustomerFlowManager monitors stuck & replanning for ent.
+    t13_grp.members.append(ent)
+    r35 = _MockRobot(x=6.4, y=4.15, radius=ROBOT_RADIUS)
+
+    for _ in range(500):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: False, robots=[r35])
+        step_all_people(flow.active_people(), SIM_DT, rmap, robots=[r35])
+        if ent.state == PersonState.SEATED_WAITING:
+            break
+
+    assert ent.state == PersonState.SEATED_WAITING

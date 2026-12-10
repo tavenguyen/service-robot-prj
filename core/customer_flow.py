@@ -349,8 +349,10 @@ class CustomerFlowManager:
             if math.hypot(rx - goal.x, ry - goal.y) <= 0.35:
                 continue
             rad = float(getattr(r, "radius", ROBOT_RADIUS))
-            circles_wide.append((rx, ry, rad + 0.18))
-            circles_tight.append((rx, ry, rad + 0.05))
+            dist_r = math.hypot(rx - member.x, ry - member.y)
+            max_safe_r = max(0.05, dist_r - 0.02)
+            circles_wide.append((rx, ry, min(rad + member.radius + 0.10, max_safe_r)))
+            circles_tight.append((rx, ry, min(rad + member.radius + 0.02, max_safe_r)))
 
         grid_wide = (
             self.global_grid.with_extra_circles(circles_wide)

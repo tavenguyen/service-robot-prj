@@ -207,7 +207,11 @@ def _is_roaming_position_clear(
         return False
 
     for other in other_people:
-        if other is person or not other.is_active:
+        if (
+            other is person
+            or not other.is_active
+            or other.state in (PersonState.SEATED_WAITING, PersonState.EATING)
+        ):
             continue
         if math.hypot(x - other.x, y - other.y) < person.radius + other.radius:
             return False
@@ -487,7 +491,11 @@ def _compute_social_force(
         return True
 
     for other in other_people:
-        if other is person or not other.is_active:
+        if (
+            other is person
+            or not other.is_active
+            or other.state in (PersonState.SEATED_WAITING, PersonState.EATING)
+        ):
             continue
         _accumulate(
             other.x,
@@ -608,7 +616,7 @@ def step_customer_person(
         <= IGNORE_CHAIR_TOLERANCE
         and (
             (len(person.path) == 1 and dist_to_final <= 1.8)
-            or (len(person.path) == 2 and dist_to_final <= 1.2)
+            or (len(person.path) == 2 and dist_to_final <= 0.65)
         )
     )
     is_initial_chair_departure = (
@@ -760,19 +768,7 @@ def step_customer_person(
             else:
                 cross_rep = des_vx * rep_vy - des_vy * rep_vx
                 sign_pref = 1.0 if cross_rep >= 0.0 else -1.0
-            cur_r_clear_now = (
-                _min_robot_clearance(
-                    person.x, person.y, person.radius, robots, CUSTOMER_ROBOT_CLEARANCE
-                )
-                if enforce_robot_clearance
-                else 1.0
-            )
-            angles = (
-                (35.0, 65.0, 95.0, 125.0, 150.0, 180.0)
-                if (person.stuck_timer >= 0.4 or cur_r_clear_now < 0.0)
-                else (35.0, 65.0, 95.0, 125.0)
-            )
-            for deg in angles:
+            for deg in (35.0, 65.0, 95.0, 125.0, 150.0, 180.0):
                 for sign in (sign_pref, -sign_pref):
                     ang = des_angle + sign * math.radians(deg)
                     svx = step_speed * math.cos(ang)
