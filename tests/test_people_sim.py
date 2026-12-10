@@ -731,3 +731,40 @@ def test_customer_escapes_headon_robot_between_seated_tables_t13_t14() -> None:
             break
 
     assert ent.state == PersonState.SEATED_WAITING
+
+
+def test_exiting_customer_never_enters_table_bounds_when_blocked() -> None:
+    from core.customer_flow import CustomerFlowManager
+    from core.occupancy_grid import GlobalOccupancyGrid
+
+    rmap = load_map(Path("config/maps/vie_restaurant.json"))
+    grid = GlobalOccupancyGrid(rmap)
+    flow = CustomerFlowManager(rmap, grid, rng=np.random.default_rng(308))
+
+    grp = flow.spawn_group_for_table(19, group_size=2, entrance_id="E1", eating_time=0.1)
+    assert grp is not None
+    for _ in range(600):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: True)
+        step_all_people(flow.active_people(), SIM_DT, rmap)
+        if grp.is_exiting:
+            break
+    assert grp.is_exiting
+
+    # Place robots blocking the right aisle of T19 (like R5, R6 in the screenshot).
+    r5 = _MockRobot(x=13.5, y=4.9, radius=ROBOT_RADIUS)
+    r6 = _MockRobot(x=13.5, y=4.3, radius=ROBOT_RADIUS)
+    t19 = next(t for t in rmap.tables if t.id == 19)
+    x0, y0, x1, y1 = t19.bounds
+
+    for _ in range(800):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: True, robots=[r5, r6])
+        step_all_people(flow.active_people(), SIM_DT, rmap, robots=[r5, r6])
+        for m in grp.members:
+            if m.state == PersonState.EXITING:
+                assert not (x0 < m.x < x1 and y0 < m.y < y1), (
+                    f"Exiting customer {m.id} entered T19 bounds at ({m.x:.2f}, {m.y:.2f})"
+                )
+        if not flow.is_table_occupied(19):
+            break
+
+    assert not flow.is_table_occupied(19)

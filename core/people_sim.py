@@ -115,6 +115,7 @@ def _min_static_clearance(
     ignore_chair_pos: tuple[float, float] | None = None,
     chair_margin: float = 0.0,
     table_margin: float = 0.0,
+    ignore_all_chairs: bool = False,
 ) -> float:
     """Return signed minimum clearance from circle (x, y, radius) to map bounds and static obstacles."""
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)) or radius < 0.0:
@@ -132,17 +133,18 @@ def _min_static_clearance(
         clear = _aabb_distance(x, y, table.bounds) - eff_table_r
         if clear < min_clear:
             min_clear = clear
-        for chair in table.chairs:
-            if (
-                ignore_chair_pos is not None
-                and math.hypot(chair.x - ignore_chair_pos[0], chair.y - ignore_chair_pos[1])
-                <= IGNORE_CHAIR_TOLERANCE
-            ):
-                continue
-            eff_chair_r = max(0.0, chair.r - chair_margin)
-            clear = math.hypot(x - chair.x, y - chair.y) - (eff_chair_r + radius)
-            if clear < min_clear:
-                min_clear = clear
+        if not ignore_all_chairs:
+            for chair in table.chairs:
+                if (
+                    ignore_chair_pos is not None
+                    and math.hypot(chair.x - ignore_chair_pos[0], chair.y - ignore_chair_pos[1])
+                    <= IGNORE_CHAIR_TOLERANCE
+                ):
+                    continue
+                eff_chair_r = max(0.0, chair.r - chair_margin)
+                clear = math.hypot(x - chair.x, y - chair.y) - (eff_chair_r + radius)
+                if clear < min_clear:
+                    min_clear = clear
 
     return min_clear
 
@@ -156,6 +158,7 @@ def _collides_static(
     ignore_chair_pos: tuple[float, float] | None = None,
     chair_margin: float = 0.0,
     table_margin: float = 0.0,
+    ignore_all_chairs: bool = False,
 ) -> bool:
     """Return True if circle (x, y, radius) collides with map bounds, walls, tables, or chairs."""
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)) or radius < 0.0:
@@ -171,16 +174,17 @@ def _collides_static(
     for table in rmap.tables:
         if _circle_intersects_aabb(x, y, eff_table_r, table.bounds):
             return True
-        for chair in table.chairs:
-            if (
-                ignore_chair_pos is not None
-                and math.hypot(chair.x - ignore_chair_pos[0], chair.y - ignore_chair_pos[1])
-                <= IGNORE_CHAIR_TOLERANCE
-            ):
-                continue
-            eff_chair_r = max(0.0, chair.r - chair_margin)
-            if math.hypot(x - chair.x, y - chair.y) < eff_chair_r + radius:
-                return True
+        if not ignore_all_chairs:
+            for chair in table.chairs:
+                if (
+                    ignore_chair_pos is not None
+                    and math.hypot(chair.x - ignore_chair_pos[0], chair.y - ignore_chair_pos[1])
+                    <= IGNORE_CHAIR_TOLERANCE
+                ):
+                    continue
+                eff_chair_r = max(0.0, chair.r - chair_margin)
+                if math.hypot(x - chair.x, y - chair.y) < eff_chair_r + radius:
+                    return True
 
     return False
 
@@ -615,18 +619,18 @@ def step_customer_person(
         and math.hypot(final_goal.x - ignore_chair_pos[0], final_goal.y - ignore_chair_pos[1])
         <= IGNORE_CHAIR_TOLERANCE
         and (
-            (len(person.path) == 1 and dist_to_final <= 1.8)
+            (len(person.path) == 1 and dist_to_final <= 1.2)
             or (len(person.path) == 2 and dist_to_final <= 0.65)
         )
     )
     is_initial_chair_departure = (
         person.state == PersonState.EXITING
         and ignore_chair_pos is not None
-        and math.hypot(person.x - ignore_chair_pos[0], person.y - ignore_chair_pos[1]) <= 1.5
+        and math.hypot(person.x - ignore_chair_pos[0], person.y - ignore_chair_pos[1]) <= 0.9
     )
-    bypass_chair_table_collision = is_final_chair_approach or is_initial_chair_departure
+    bypass_chair_table_collision = is_final_chair_approach
 
-    if bypass_chair_table_collision:
+    if is_final_chair_approach or is_initial_chair_departure:
         rep_vx, rep_vy = 0.0, 0.0
     else:
         rep_vx, rep_vy = _compute_social_force(
@@ -711,6 +715,7 @@ def step_customer_person(
                 _circle_intersects_aabb(cx, cy, person.radius, wall.bounds)
                 for wall in rmap.walls
             )
+        eff_table_margin = CHAIR_SHOULDER_MARGIN if is_initial_chair_departure else TABLE_SHOULDER_MARGIN
         if not _collides_static(
             cx,
             cy,
@@ -718,7 +723,8 @@ def step_customer_person(
             rmap,
             ignore_chair_pos=ignore_chair_pos,
             chair_margin=CHAIR_SHOULDER_MARGIN,
-            table_margin=TABLE_SHOULDER_MARGIN,
+            table_margin=eff_table_margin,
+            ignore_all_chairs=is_initial_chair_departure,
         ):
             return True
         cur_clear = _min_static_clearance(
@@ -728,7 +734,8 @@ def step_customer_person(
             rmap,
             ignore_chair_pos=ignore_chair_pos,
             chair_margin=CHAIR_SHOULDER_MARGIN,
-            table_margin=TABLE_SHOULDER_MARGIN,
+            table_margin=eff_table_margin,
+            ignore_all_chairs=is_initial_chair_departure,
         )
         if cur_clear < 0.0:
             next_clear = _min_static_clearance(
@@ -738,7 +745,8 @@ def step_customer_person(
                 rmap,
                 ignore_chair_pos=ignore_chair_pos,
                 chair_margin=CHAIR_SHOULDER_MARGIN,
-                table_margin=TABLE_SHOULDER_MARGIN,
+                table_margin=eff_table_margin,
+                ignore_all_chairs=is_initial_chair_departure,
             )
             return next_clear > cur_clear + 1e-9
         return False
