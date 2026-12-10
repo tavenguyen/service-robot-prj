@@ -464,13 +464,21 @@ def step_customer_person(
     is_final_chair_approach = (
         person.state == PersonState.ENTERING
         and ignore_chair_pos is not None
-        and len(person.path) == 1
         and math.hypot(final_goal.x - ignore_chair_pos[0], final_goal.y - ignore_chair_pos[1])
         <= IGNORE_CHAIR_TOLERANCE
-        and dist_to_final <= 1.8
+        and (
+            (len(person.path) == 1 and dist_to_final <= 1.8)
+            or (len(person.path) == 2 and dist_to_final <= 1.2)
+        )
     )
+    is_initial_chair_departure = (
+        person.state == PersonState.EXITING
+        and ignore_chair_pos is not None
+        and math.hypot(person.x - ignore_chair_pos[0], person.y - ignore_chair_pos[1]) <= 1.5
+    )
+    bypass_chair_table_collision = is_final_chair_approach or is_initial_chair_departure
 
-    if is_final_chair_approach:
+    if bypass_chair_table_collision:
         rep_vx, rep_vy = 0.0, 0.0
     else:
         rep_vx, rep_vy = _compute_social_force(
@@ -491,9 +499,9 @@ def step_customer_person(
         vy *= scale
 
     def _is_step_allowed(cx: float, cy: float) -> bool:
-        if is_final_chair_approach:
-            # On final seating approach, only enforce map bounds and walls so the customer
-            # (R=0.25m) can step onto a chair placed 0.20m from the table edge / next chair.
+        if bypass_chair_table_collision:
+            # On final seating approach or initial chair departure, only enforce map bounds and walls
+            # so the customer (R=0.25m) can step past a chair placed 0.20m from the table/next chair.
             if (
                 cx < person.radius
                 or cx > rmap.width - person.radius

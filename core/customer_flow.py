@@ -18,6 +18,7 @@ from core.models import (
     CUSTOMER_STAGGER_MAX,
     CUSTOMER_STAGGER_MIN,
     PERSON_RADIUS,
+    Chair,
     Entrance,
     Person,
     PersonState,
@@ -206,6 +207,49 @@ class CustomerFlowManager:
         group.members.append(person)
         return person
 
+    def _chair_departure_point(self, table: Table, chair: Chair) -> Point2D:
+        """Compute a free clearance point outside the chair/table pocket."""
+        x0, y0, x1, y1 = table.bounds
+        edge_x = min(max(chair.x, x0), x1)
+        edge_y = min(max(chair.y, y0), y1)
+        dx = chair.x - edge_x
+        dy = chair.y - edge_y
+        norm = math.hypot(dx, dy)
+        if norm <= 1e-6:
+            dx = chair.x - table.x
+            dy = chair.y - table.y
+            norm = math.hypot(dx, dy)
+        if norm <= 1e-6:
+            ux, uy = 0.0, 1.0
+        else:
+            ux, uy = dx / norm, dy / norm
+
+        margin = PERSON_RADIUS + 0.05
+        # Prefer stepping radially outward from the table; if blocked (e.g. near a wall),
+        # try tangential directions along the table side until a grid-free point is found.
+        tx, ty = -uy, ux
+        dirs = [
+            (ux, uy),
+            (tx, ty),
+            (-tx, -ty),
+            (tx - 0.15 * ux, ty - 0.15 * uy),
+            (-tx - 0.15 * ux, -ty - 0.15 * uy),
+        ]
+        for dist in (0.55, 0.85, 1.25, 1.65):
+            candidates: list[Point2D] = []
+            for dir_x, dir_y in dirs:
+                cx = min(max(chair.x + dir_x * dist, margin), self.rmap.width - margin)
+                cy = min(max(chair.y + dir_y * dist, margin), self.rmap.height - margin)
+                if self.global_grid.is_world_point_free(cx, cy):
+                    candidates.append(Point2D(cx, cy))
+            if candidates:
+                sw = table.service_waypoint
+                return min(candidates, key=lambda p: p.distance_to(sw))
+
+        dep_x = min(max(chair.x + ux * 0.55, margin), self.rmap.width - margin)
+        dep_y = min(max(chair.y + uy * 0.55, margin), self.rmap.height - margin)
+        return Point2D(dep_x, dep_y)
+
     @staticmethod
     def _table_perimeter_approach(
         table: Table,
@@ -323,14 +367,26 @@ class CustomerFlowManager:
                         exit_target = nearest_entrance.center
                         for member in group.members:
                             member.state = PersonState.EXITING
+                            start_pt = member.position
+                            dep_pt: Point2D | None = None
+                            if (
+                                table is not None
+                                and member.chair_index is not None
+                                and 0 <= member.chair_index < len(table.chairs)
+                            ):
+                                dep_pt = self._chair_departure_point(
+                                    table, table.chairs[member.chair_index]
+                                )
+                                start_pt = dep_pt
+
                             plan = plan_astar(
                                 self.global_grid,
-                                member.position,
+                                start_pt,
                                 exit_target,
                                 snap_goal_to_free=True,
                             )
                             if plan.success and plan.path:
-                                path = list(plan.path)
+                                path = ([dep_pt] if dep_pt is not None else []) + list(plan.path)
                             elif table is not None:
                                 sw = table.service_waypoint
                                 sw_plan = plan_astar(
@@ -339,12 +395,13 @@ class CustomerFlowManager:
                                     exit_target,
                                     snap_goal_to_free=True,
                                 )
-                                path = self._table_perimeter_approach(table, member.position, sw)
+                                path = ([dep_pt] if dep_pt is not None else [])
+                                path.extend(self._table_perimeter_approach(table, start_pt, sw))
                                 path.append(sw)
                                 if sw_plan.success and sw_plan.path:
                                     path.extend(sw_plan.path)
                             else:
-                                path = []
+                                path = [dep_pt] if dep_pt is not None else []
                             if not path or path[-1].distance_to(exit_target) > 1e-6:
                                 path.append(exit_target)
                             member.path = path

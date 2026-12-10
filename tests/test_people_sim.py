@@ -490,3 +490,41 @@ def test_customer_group_seats_cleanly_on_four_chair_vie_restaurant_table() -> No
     assert not group.pending_spawns
     assert len(group.members) == 4
     assert all(m.state == PersonState.SEATED_WAITING for m in group.members)
+
+
+@pytest.mark.parametrize(
+    "map_rel_path",
+    ["config/maps/default_map.json", "config/maps/vie_restaurant.json"],
+)
+def test_all_tables_enter_eat_exit_and_reopen_without_getting_stuck(map_rel_path: str) -> None:
+    from core.customer_flow import CustomerFlowManager
+    from core.occupancy_grid import GlobalOccupancyGrid
+
+    rmap = load_map(Path(map_rel_path))
+    grid = GlobalOccupancyGrid(rmap)
+
+    for table in rmap.tables:
+        if not table.chairs:
+            continue
+        flow = CustomerFlowManager(rmap, grid, rng=np.random.default_rng(table.id + 10))
+        grp = flow.spawn_group_for_table(
+            table.id,
+            group_size=len(table.chairs),
+            eating_time=0.2,
+        )
+        assert grp is not None
+
+        for _ in range(1200):
+            flow.step(SIM_DT, table_ready_to_eat=lambda _tid: True)
+            step_all_people(flow.active_people(), SIM_DT, rmap)
+            if not flow.is_table_occupied(table.id):
+                break
+
+        assert not flow.is_table_occupied(table.id), (
+            f"{map_rel_path} table {table.id} remained occupied: "
+            f"{[(m.chair_index, m.state.value, round(m.x, 2), round(m.y, 2)) for m in grp.members]}"
+        )
+
+        # Verify a second group can enter the same table right after the first group exits.
+        grp2 = flow.spawn_group_for_table(table.id, group_size=1, eating_time=0.2)
+        assert grp2 is not None
