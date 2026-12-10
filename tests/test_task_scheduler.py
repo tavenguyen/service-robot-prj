@@ -517,3 +517,46 @@ def test_stuck_recovery_activates_after_repeated_replans(monkeypatch: pytest.Mon
     vx_rec, vy_rec, _ = sched._compute_stuck_recovery_velocity(r2, [r1])
     assert math.hypot(vx_rec, vy_rec) > 0.0
     assert vx_rec < 0.0
+
+
+def test_parking_allocation_fills_deepest_slots_first() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(201))
+
+    robots = [sched.add_robot() for _ in range(5)]
+    assert all(r is not None for r in robots)
+
+    n = len(sched.parking_slots)
+    expected_indices = set(range(n - 5, n))
+    assert set(sched.reserved_slots.keys()) == expected_indices
+    # Front-most doorway slots (0..9) must remain free for incoming/outgoing robots.
+    for front_idx in range(10):
+        assert front_idx not in sched.reserved_slots
+
+    # Release the deepest slot and verify a returning robot reclaims it first.
+    deepest_idx = n - 1
+    deepest_robot_id = sched.reserved_slots[deepest_idx]
+    sched._release_parking_slot(deepest_robot_id)
+    reclaimed = sched._allocate_parking_slot(deepest_robot_id)
+    assert reclaimed == sched.parking_slots[deepest_idx]
+
+
+def test_dispatch_selects_outermost_robot_with_shortest_actual_path() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(202))
+
+    # r_inner is closer to target in Euclidean distance, but behind a wall (y=12.6, x=17.5).
+    # r_outer is outside in the hallway (x=14.5, y=9.2) with a much shorter actual A* path.
+    r_inner = sched.add_robot()
+    r_outer = sched.add_robot()
+    assert r_inner is not None and r_outer is not None
+
+    r_inner.x, r_inner.y = 17.5, 12.6
+    r_outer.x, r_outer.y = 14.5, 9.2
+
+    target = Point2D(13.0, 9.5)
+    chosen, plan = sched._select_unblocked_idle_robot([r_inner, r_outer], target)
+    assert chosen.id == r_outer.id
+    assert plan is not None and plan.success

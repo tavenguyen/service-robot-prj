@@ -186,11 +186,34 @@ class TaskScheduler:
         for idx, holder in self.reserved_slots.items():
             if holder == robot_id:
                 return self.parking_slots[idx]
-        for idx, slot in enumerate(self.parking_slots):
-            if idx not in self.reserved_slots:
-                self.reserved_slots[idx] = robot_id
-                return slot
-        return None
+
+        free_indices = [
+            idx
+            for idx in range(len(self.parking_slots) - 1, -1, -1)
+            if idx not in self.reserved_slots
+        ]
+        if not free_indices:
+            return None
+
+        robot = self.get_robot(robot_id)
+        if robot is not None:
+            aware_grid = self._planning_grid_for(robot)
+            for idx in free_indices:
+                slot = self.parking_slots[idx]
+                res = plan_path(
+                    aware_grid,
+                    robot.position,
+                    slot,
+                    robot.planner_type,
+                    snap_goal_to_free=True,
+                )
+                if res.success:
+                    self.reserved_slots[idx] = robot_id
+                    return slot
+
+        deepest_idx = free_indices[0]
+        self.reserved_slots[deepest_idx] = robot_id
+        return self.parking_slots[deepest_idx]
 
     def _release_parking_slot(self, robot_id: str) -> None:
         for idx in [k for k, holder in self.reserved_slots.items() if holder == robot_id]:
@@ -657,9 +680,15 @@ class TaskScheduler:
         idle_robots: list[OmniRobot],
         target: Point2D,
     ) -> tuple[OmniRobot, PlanResult | None]:
-        """Pick the closest idle robot with a clear path, returning (robot, plan_result)."""
+        """Pick the outermost idle robot with the shortest actual A* path to target."""
         ordered = sorted(idle_robots, key=lambda r: r.position.distance_to(target))
+        best_robot: OmniRobot | None = None
+        best_plan: PlanResult | None = None
+        best_len = math.inf
+
         for candidate in ordered:
+            if candidate.position.distance_to(target) >= best_len:
+                break
             aware_grid = self._planning_grid_for(candidate)
             res = plan_path(
                 aware_grid,
@@ -668,8 +697,13 @@ class TaskScheduler:
                 candidate.planner_type,
                 snap_goal_to_free=True,
             )
-            if res.success:
-                return candidate, res
+            if res.success and res.path_length < best_len:
+                best_len = res.path_length
+                best_robot = candidate
+                best_plan = res
+
+        if best_robot is not None:
+            return best_robot, best_plan
         return ordered[0], None
 
     def _dispatch_idle_robots(self) -> None:
