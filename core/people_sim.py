@@ -39,6 +39,8 @@ ROBOT_LOOKAHEAD_SEC: float = 0.35
 CUSTOMER_VEL_SMOOTH_RATE: float = 8.0
 ROAMING_MAX_STEER_RATE: float = 2.8
 TANGENTIAL_HYSTERESIS_BAND: float = 0.15
+CHAIR_SHOULDER_MARGIN: float = 0.04
+TABLE_SHOULDER_MARGIN: float = 0.02
 IGNORE_CHAIR_TOLERANCE: float = 0.05
 _SPAWN_RANDOM_ATTEMPTS: int = 2000
 
@@ -111,6 +113,8 @@ def _min_static_clearance(
     rmap: RestaurantMap,
     *,
     ignore_chair_pos: tuple[float, float] | None = None,
+    chair_margin: float = 0.0,
+    table_margin: float = 0.0,
 ) -> float:
     """Return signed minimum clearance from circle (x, y, radius) to map bounds and static obstacles."""
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)) or radius < 0.0:
@@ -123,8 +127,9 @@ def _min_static_clearance(
         if clear < min_clear:
             min_clear = clear
 
+    eff_table_r = max(0.0, radius - table_margin)
     for table in rmap.tables:
-        clear = _aabb_distance(x, y, table.bounds) - radius
+        clear = _aabb_distance(x, y, table.bounds) - eff_table_r
         if clear < min_clear:
             min_clear = clear
         for chair in table.chairs:
@@ -134,7 +139,8 @@ def _min_static_clearance(
                 <= IGNORE_CHAIR_TOLERANCE
             ):
                 continue
-            clear = math.hypot(x - chair.x, y - chair.y) - (chair.r + radius)
+            eff_chair_r = max(0.0, chair.r - chair_margin)
+            clear = math.hypot(x - chair.x, y - chair.y) - (eff_chair_r + radius)
             if clear < min_clear:
                 min_clear = clear
 
@@ -148,6 +154,8 @@ def _collides_static(
     rmap: RestaurantMap,
     *,
     ignore_chair_pos: tuple[float, float] | None = None,
+    chair_margin: float = 0.0,
+    table_margin: float = 0.0,
 ) -> bool:
     """Return True if circle (x, y, radius) collides with map bounds, walls, tables, or chairs."""
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)) or radius < 0.0:
@@ -159,8 +167,9 @@ def _collides_static(
         if _circle_intersects_aabb(x, y, radius, wall.bounds):
             return True
 
+    eff_table_r = max(0.0, radius - table_margin)
     for table in rmap.tables:
-        if _circle_intersects_aabb(x, y, radius, table.bounds):
+        if _circle_intersects_aabb(x, y, eff_table_r, table.bounds):
             return True
         for chair in table.chairs:
             if (
@@ -169,7 +178,8 @@ def _collides_static(
                 <= IGNORE_CHAIR_TOLERANCE
             ):
                 continue
-            if math.hypot(x - chair.x, y - chair.y) < chair.r + radius:
+            eff_chair_r = max(0.0, chair.r - chair_margin)
+            if math.hypot(x - chair.x, y - chair.y) < eff_chair_r + radius:
                 return True
 
     return False
@@ -693,7 +703,15 @@ def step_customer_person(
                 _circle_intersects_aabb(cx, cy, person.radius, wall.bounds)
                 for wall in rmap.walls
             )
-        if not _collides_static(cx, cy, person.radius, rmap, ignore_chair_pos=ignore_chair_pos):
+        if not _collides_static(
+            cx,
+            cy,
+            person.radius,
+            rmap,
+            ignore_chair_pos=ignore_chair_pos,
+            chair_margin=CHAIR_SHOULDER_MARGIN,
+            table_margin=TABLE_SHOULDER_MARGIN,
+        ):
             return True
         cur_clear = _min_static_clearance(
             person.x,
@@ -701,6 +719,8 @@ def step_customer_person(
             person.radius,
             rmap,
             ignore_chair_pos=ignore_chair_pos,
+            chair_margin=CHAIR_SHOULDER_MARGIN,
+            table_margin=TABLE_SHOULDER_MARGIN,
         )
         if cur_clear < 0.0:
             next_clear = _min_static_clearance(
@@ -709,6 +729,8 @@ def step_customer_person(
                 person.radius,
                 rmap,
                 ignore_chair_pos=ignore_chair_pos,
+                chair_margin=CHAIR_SHOULDER_MARGIN,
+                table_margin=TABLE_SHOULDER_MARGIN,
             )
             return next_clear > cur_clear + 1e-9
         return False

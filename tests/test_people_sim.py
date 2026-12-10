@@ -643,3 +643,41 @@ def test_customer_replans_around_robot_blocking_narrow_aisle() -> None:
 
     assert not flow.is_table_occupied(20)
     assert member.state == PersonState.EXITED
+
+
+def test_stuck_customer_can_squeeze_between_t16_and_t17_chairs() -> None:
+    from core.customer_flow import CustomerFlowManager
+    from core.occupancy_grid import GlobalOccupancyGrid
+
+    rmap = load_map(Path("config/maps/vie_restaurant.json"))
+    grid = GlobalOccupancyGrid(rmap)
+    flow = CustomerFlowManager(rmap, grid, rng=np.random.default_rng(306))
+
+    grp = flow.spawn_group_for_table(16, group_size=1, entrance_id="E1", eating_time=0.1)
+    assert grp is not None
+    for _ in range(400):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: True)
+        step_all_people(flow.active_people(), SIM_DT, rmap)
+        if grp.is_exiting:
+            break
+    assert grp.is_exiting
+    member = grp.members[0]
+
+    # Mirror the screenshot: R3 blocks the aisle below (9.1, 2.7), another robot blocks left (8.3, 3.7).
+    r3 = _MockRobot(x=9.1, y=2.7, radius=ROBOT_RADIUS)
+    r_left = _MockRobot(x=8.3, y=3.7, radius=ROBOT_RADIUS)
+    member.x, member.y = 9.2, 3.7
+    member.path = [Point2D(9.1, 3.0), Point2D(10.5, 0.8)]
+
+    crossed_t16_t17_gap = False
+    for _ in range(600):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: True, robots=[r3, r_left])
+        step_all_people(flow.active_people(), SIM_DT, rmap, robots=[r3, r_left])
+        if member.x > 10.2 and 3.3 <= member.y <= 3.8:
+            crossed_t16_t17_gap = True
+        if not flow.is_table_occupied(16):
+            break
+
+    assert crossed_t16_t17_gap
+    assert not flow.is_table_occupied(16)
+    assert member.state == PersonState.EXITED

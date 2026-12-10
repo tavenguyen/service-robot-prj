@@ -69,6 +69,7 @@ class CustomerFlowManager:
     ) -> None:
         self.rmap: RestaurantMap = rmap
         self.global_grid: GlobalOccupancyGrid = global_grid
+        self._person_grid: GlobalOccupancyGrid = GlobalOccupancyGrid(rmap, inflation_radius=0.22)
         self.rng: np.random.Generator = rng if rng is not None else np.random.default_rng()
         self.groups: dict[int, CustomerGroup] = {}
         self.table_to_group: dict[int, int] = {}
@@ -357,8 +358,22 @@ class CustomerFlowManager:
             else self.global_grid
         )
         plan = plan_astar(grid_wide, member.position, goal, snap_goal_to_free=True)
+
+        person_grid_wide = (
+            self._person_grid.with_extra_circles(circles_wide)
+            if circles_wide
+            else self._person_grid
+        )
+        person_plan = plan_astar(
+            person_grid_wide, member.position, goal, snap_goal_to_free=True
+        )
+        if person_plan.success and (
+            not plan.success or person_plan.path_length * 1.35 < plan.path_length
+        ):
+            plan = person_plan
+
         if not plan.success and circles_tight:
-            grid_tight = self.global_grid.with_extra_circles(circles_tight)
+            grid_tight = self._person_grid.with_extra_circles(circles_tight)
             plan = plan_astar(grid_tight, member.position, goal, snap_goal_to_free=True)
 
         if plan.success and plan.path:
