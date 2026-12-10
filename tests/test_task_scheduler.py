@@ -620,3 +620,34 @@ def test_stuck_recovery_prefers_open_direction_away_from_wall_and_blocker() -> N
     assert math.hypot(vx_rec, vy_rec) > 0.3
     # Should move away from r1 (3.0, 2.2), not toward r1.
     assert vx_rec <= 0.0 or vy_rec <= 0.0
+
+
+def test_35_robots_full_parking_bay_maneuver_without_deadlock() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(206))
+
+    # Fill all 35 parking slots and dispatch 4 orders so robots exit and re-enter full bay.
+    for _ in range(sched.n_max):
+        assert sched.add_robot() is not None
+    assert len(sched.robots) == 35
+
+    orders = []
+    for tid in (21, 22):
+        orders.extend(sched.place_order(tid, [menu[0]], spawn_customer_if_empty=False))
+
+    for _ in range(1800):
+        sched.step(SIM_DT, debug_robot_id="")
+        if all(o.status == DishStatus.DELIVERED for o in orders) and all(
+            r.state == RobotState.IDLE_IN_PARKING and not r.global_path for r in sched.robots
+        ):
+            break
+
+    assert all(o.status == DishStatus.DELIVERED for o in orders)
+    parked_count = 0
+    for r in sched.robots:
+        assert r.assigned_parking_slot is not None
+        assert r.last_safety_brake is None or not r.last_safety_brake.emergency_stop
+        if r.position.distance_to(r.assigned_parking_slot) <= 0.35:
+            parked_count += 1
+    assert parked_count >= 34

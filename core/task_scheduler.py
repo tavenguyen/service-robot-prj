@@ -182,6 +182,16 @@ class TaskScheduler:
                 return robot
         return None
 
+    def _is_in_or_near_parking_zone(self, robot: OmniRobot, margin: float = 0.8) -> bool:
+        """Return True if robot is inside or within `margin` meters of kitchen.parking_zone."""
+        pz = self.rmap.kitchen.parking_zone
+        if pz is None:
+            return False
+        x0, y0, x1, y1 = pz.bounds
+        return (x0 - margin) <= robot.x <= (x1 + margin) and (y0 - margin) <= robot.y <= (
+            y1 + margin
+        )
+
     def _is_parking_slot_blocked(self, robot: OmniRobot, slot: Point2D) -> bool:
         """Return True if another robot is physically occupying or blocking `slot`."""
         for other in self.robots:
@@ -228,7 +238,7 @@ class TaskScheduler:
                     key=lambda idx: robot.position.distance_to(self.parking_slots[idx]),
                 )
 
-            parking_grid = self._planning_grid_for(robot, extra_clearance=0.22)
+            parking_grid = self._planning_grid_for(robot, extra_clearance=0.18)
             best_idx: int | None = None
             best_len = math.inf
             for idx in candidates:
@@ -253,22 +263,27 @@ class TaskScheduler:
                 self.reserved_slots[best_idx] = robot_id
                 return self.parking_slots[best_idx]
 
-            # Fallback with standard clearance if parking bay is tightly packed.
-            aware_grid = self._planning_grid_for(robot)
-            for idx in candidates:
+            # Fallback with tighter clearance: prefer nearest reachable outer slot instead of
+            # diving into a walled-off deep slot.
+            nearest_candidates = sorted(
+                candidates,
+                key=lambda idx: robot.position.distance_to(self.parking_slots[idx]),
+            )
+            aware_grid = self._planning_grid_for(robot, extra_clearance=0.12)
+            for idx in nearest_candidates:
                 slot = self.parking_slots[idx]
                 res = plan_path(
                     aware_grid,
                     robot.position,
                     slot,
                     robot.planner_type,
-                    snap_goal_to_free=True,
+                    snap_goal_to_free=False,
                 )
                 if res.success:
                     self.reserved_slots[idx] = robot_id
                     return slot
 
-            fallback_idx = candidates[0]
+            fallback_idx = nearest_candidates[0]
             self.reserved_slots[fallback_idx] = robot_id
             return self.parking_slots[fallback_idx]
 
@@ -1205,6 +1220,11 @@ class TaskScheduler:
                             other_robots=other_robots,
                             store_trajectories=(
                                 debug_robot_id is None or robot.id == debug_robot_id
+                            ),
+                            min_clearance=(
+                                SAFETY_BRAKE_DISTANCE + 0.01
+                                if self._is_in_or_near_parking_zone(robot)
+                                else None
                             ),
                         )
                         vx_cmd, vy_cmd, omega_cmd = dwa.vx_body, dwa.vy_body, dwa.omega

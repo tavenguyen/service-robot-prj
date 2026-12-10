@@ -179,6 +179,7 @@ class OmniDWAPlanner:
         people: Sequence[Person] = (),
         other_robots: Sequence[OmniRobot | Any] = (),
         store_trajectories: bool = True,
+        min_clearance: float | None = None,
     ) -> DWAResult:
         """Compute optimal Body Frame velocity (vx, vy, omega) inside Dynamic Window V_d."""
         cfg = self.config
@@ -283,8 +284,13 @@ class OmniDWAPlanner:
             obs_pts = obs_pts[(dx_obs * dx_obs + dy_obs * dy_obs) <= (reach_r * reach_r)]
         dyn_circles = self._collect_dynamic_circles(robot, people, other_robots)
 
+        eff_min_clearance = (
+            cfg.min_clearance
+            if min_clearance is None
+            else max(0.0, min(float(min_clearance), cfg.max_clearance_cap - 1e-3))
+        )
         min_dist = self._compute_trajectory_clearance(traj_pts[:, 1:, :], obs_pts, dyn_circles)
-        admissible = min_dist >= cfg.min_clearance
+        admissible = min_dist >= eff_min_clearance
 
         headon_detected, yielding, equal_priority = self._detect_headon(
             robot,
@@ -301,7 +307,7 @@ class OmniDWAPlanner:
             dist_to_lookahead,
         )
         clearance_score = np.clip(
-            (min_dist - cfg.min_clearance) / (cfg.max_clearance_cap - cfg.min_clearance),
+            (min_dist - eff_min_clearance) / (cfg.max_clearance_cap - eff_min_clearance),
             0.0,
             1.0,
         )
