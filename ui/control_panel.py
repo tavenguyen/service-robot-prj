@@ -45,6 +45,7 @@ class ControlPanel(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._syncing: bool = False
+        self._last_orders_snapshot: list[tuple[int, str, str, str]] | None = None
         self._init_ui()
         self._connect_signals()
 
@@ -374,14 +375,23 @@ class ControlPanel(QWidget):
                 self.lbl_distance.setText("Distance: 0.00 m")
 
             orders = scheduler.active_orders()
-            self.table_orders.setRowCount(len(orders))
-            for row, order in enumerate(orders):
-                self.table_orders.setItem(row, 0, QTableWidgetItem(f"Bàn {order.table_id}"))
-                self.table_orders.setItem(row, 1, QTableWidgetItem(order.dish_name))
-                self.table_orders.setItem(row, 2, QTableWidgetItem(order.ui_status_text()))
-                self.table_orders.setItem(
-                    row, 3, QTableWidgetItem(order.assigned_robot_id or "-")
+            snapshot = [
+                (
+                    order.table_id,
+                    order.dish_name,
+                    order.ui_status_text(),
+                    order.assigned_robot_id or "-",
                 )
+                for order in orders
+            ]
+            if snapshot != self._last_orders_snapshot:
+                self._last_orders_snapshot = snapshot
+                self.table_orders.setRowCount(len(snapshot))
+                for row, (tid, dish_name, status_text, robot_id) in enumerate(snapshot):
+                    self.table_orders.setItem(row, 0, QTableWidgetItem(f"Bàn {tid}"))
+                    self.table_orders.setItem(row, 1, QTableWidgetItem(dish_name))
+                    self.table_orders.setItem(row, 2, QTableWidgetItem(status_text))
+                    self.table_orders.setItem(row, 3, QTableWidgetItem(robot_id))
 
             self.chk_auto_customer_flow.setChecked(scheduler.auto_customer_flow)
             self.chk_auto_random_order.setChecked(scheduler.auto_random_order)

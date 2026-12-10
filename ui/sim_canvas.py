@@ -16,6 +16,7 @@ from PyQt5.QtGui import (
     QPainter,
     QPaintEvent,
     QPen,
+    QPixmap,
     QPolygonF,
     QWheelEvent,
 )
@@ -128,6 +129,8 @@ class SimCanvas(QWidget):
             scale=self.DEFAULT_SCALE,
         )
         self._global_grid_image: QImage | None = self._build_global_grid_image()
+        self._static_cache: QPixmap | None = None
+        self._static_cache_key: tuple[int, int, bool, int, float] | None = None
         self._update_canvas_size()
 
     # ------------------------------------------------------------------
@@ -153,6 +156,8 @@ class SimCanvas(QWidget):
             scale=self._transform.scale,
         )
         self._global_grid_image = self._build_global_grid_image()
+        self._static_cache = None
+        self._static_cache_key = None
         self._update_canvas_size()
         self.update()
 
@@ -302,11 +307,34 @@ class SimCanvas(QWidget):
         map_w = rmap.width if rmap is not None else DEFAULT_MAP_WIDTH
         map_h = rmap.height if rmap is not None else DEFAULT_MAP_HEIGHT
 
-        # 1. Floor background + 1.0m coordinate grid + meter axis labels
-        painter.fillRect(self.rect(), QColor("#ECEFF1"))
-        floor_rect = self._transform.world_rect_to_screen(0.0, 0.0, map_w, map_h)
-        painter.fillRect(floor_rect, QColor("#FAFAFA"))
-        self._draw_grid_and_axes(painter, floor_rect, map_w, map_h)
+        cache_key = (
+            self.width(),
+            self.height(),
+            self._debug.global_grid,
+            id(rmap) if rmap is not None else 0,
+            self._transform.scale,
+        )
+        if self._static_cache is None or self._static_cache_key != cache_key:
+            pixmap = QPixmap(self.size())
+            cache_painter = QPainter(pixmap)
+            cache_painter.setRenderHint(QPainter.Antialiasing, True)
+            cache_painter.fillRect(self.rect(), QColor("#ECEFF1"))
+            floor_rect = self._transform.world_rect_to_screen(0.0, 0.0, map_w, map_h)
+            cache_painter.fillRect(floor_rect, QColor("#FAFAFA"))
+            self._draw_grid_and_axes(cache_painter, floor_rect, map_w, map_h)
+            if self._scheduler is not None and rmap is not None:
+                if self._debug.global_grid and self._global_grid_image is not None:
+                    cache_painter.drawImage(floor_rect, self._global_grid_image)
+                self._draw_parking_zone(cache_painter, rmap)
+                self._draw_entrances(cache_painter, rmap)
+                self._draw_pickup_waypoints(cache_painter, rmap)
+                self._draw_service_waypoints(cache_painter, rmap)
+                self._draw_walls(cache_painter, rmap)
+            cache_painter.end()
+            self._static_cache = pixmap
+            self._static_cache_key = cache_key
+
+        painter.drawPixmap(0, 0, self._static_cache)
 
         if self._scheduler is None or rmap is None:
             painter.end()
@@ -314,22 +342,11 @@ class SimCanvas(QWidget):
 
         active_robot = self._active_robot()
 
-        # 2. Global Grid layer
-        if self._debug.global_grid and self._global_grid_image is not None:
-            painter.drawImage(floor_rect, self._global_grid_image)
-
         # 3. Local Occupancy Grid layer (8m x 8m around active_robot)
         if self._debug.local_grid and active_robot is not None:
             self._draw_local_grid(painter, active_robot)
 
-        # 4. Virtual zones (parking_zone, entrances, pickup_waypoints, service_waypoints)
-        self._draw_parking_zone(painter, rmap)
-        self._draw_entrances(painter, rmap)
-        self._draw_pickup_waypoints(painter, rmap)
-        self._draw_service_waypoints(painter, rmap)
-
-        # 5. Static obstacles (Walls, Chairs, Tables)
-        self._draw_walls(painter, rmap)
+        # 5b. Tables & Chairs (with live occupancy & order count badges)
         self._draw_tables_and_chairs(painter, rmap)
 
         # 6. Planned Path layer

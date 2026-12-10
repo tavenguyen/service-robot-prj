@@ -276,6 +276,11 @@ class OmniDWAPlanner:
         )
 
         obs_pts = self._extract_lidar_points(lidar_scan)
+        if obs_pts.shape[0] > 0:
+            reach_r = cfg.v_max * cfg.predict_time + cfg.max_clearance_cap + 0.1
+            dx_obs = obs_pts[:, 0] - robot.x
+            dy_obs = obs_pts[:, 1] - robot.y
+            obs_pts = obs_pts[(dx_obs * dx_obs + dy_obs * dy_obs) <= (reach_r * reach_r)]
         dyn_circles = self._collect_dynamic_circles(robot, people, other_robots)
 
         min_dist = self._compute_trajectory_clearance(traj_pts[:, 1:, :], obs_pts, dyn_circles)
@@ -316,22 +321,36 @@ class OmniDWAPlanner:
             + w_delta * right_hand_score
         )
 
-        trajectories = [
-            DWATrajectory(
-                vx_body=float(vx_cand[i]),
-                vy_body=float(vy_cand[i]),
-                omega=float(omega_cand[i]),
-                points=traj_pts[i],
-                score=float(total_score[i]),
-                admissible=bool(admissible[i]),
-            )
-            for i in range(vx_cand.shape[0])
-        ]
+        if store_trajectories:
+            trajectories = [
+                DWATrajectory(
+                    vx_body=float(vx_cand[i]),
+                    vy_body=float(vy_cand[i]),
+                    omega=float(omega_cand[i]),
+                    points=traj_pts[i],
+                    score=float(total_score[i]),
+                    admissible=bool(admissible[i]),
+                )
+                for i in range(vx_cand.shape[0])
+            ]
+        else:
+            trajectories = []
 
         admissible_indices = np.flatnonzero(admissible)
         if admissible_indices.size > 0:
             best_idx = int(admissible_indices[int(np.argmax(total_score[admissible_indices]))])
-            best_traj = trajectories[best_idx]
+            best_traj = (
+                trajectories[best_idx]
+                if store_trajectories
+                else DWATrajectory(
+                    vx_body=float(vx_cand[best_idx]),
+                    vy_body=float(vy_cand[best_idx]),
+                    omega=float(omega_cand[best_idx]),
+                    points=traj_pts[best_idx],
+                    score=float(total_score[best_idx]),
+                    admissible=True,
+                )
+            )
             if store_trajectories:
                 robot.dwa_trajectories = trajectories
             return DWAResult(
@@ -350,7 +369,18 @@ class OmniDWAPlanner:
         stay_dist = self._compute_point_clearance(robot.x, robot.y, obs_pts, dyn_circles)
         escape_idx = int(np.argmax(min_dist))
         if float(min_dist[escape_idx]) > stay_dist + 1e-4:
-            best_traj = trajectories[escape_idx]
+            best_traj = (
+                trajectories[escape_idx]
+                if store_trajectories
+                else DWATrajectory(
+                    vx_body=float(vx_cand[escape_idx]),
+                    vy_body=float(vy_cand[escape_idx]),
+                    omega=float(omega_cand[escape_idx]),
+                    points=traj_pts[escape_idx],
+                    score=float(total_score[escape_idx]),
+                    admissible=bool(admissible[escape_idx]),
+                )
+            )
             vx_out = best_traj.vx_body
             vy_out = best_traj.vy_body
             omega_out = best_traj.omega
@@ -576,12 +606,16 @@ class OmniDWAPlanner:
 
         if obs_pts.shape[0] > 0:
             diff = eval_pts[:, :, None, :] - obs_pts[None, None, :, :]
-            pt_dists = np.hypot(diff[..., 0], diff[..., 1])
-            min_dist = np.minimum(min_dist, np.min(pt_dists, axis=(1, 2)))
+            sq_dists = diff[..., 0] * diff[..., 0] + diff[..., 1] * diff[..., 1]
+            pt_min_dist = np.sqrt(np.min(sq_dists, axis=(1, 2)))
+            min_dist = np.minimum(min_dist, pt_min_dist)
 
         if dyn_circles.shape[0] > 0:
             cdiff = eval_pts[:, :, None, :] - dyn_circles[None, None, :, :2]
-            c_dists = np.hypot(cdiff[..., 0], cdiff[..., 1]) - dyn_circles[None, None, :, 2]
+            c_dists = (
+                np.sqrt(cdiff[..., 0] * cdiff[..., 0] + cdiff[..., 1] * cdiff[..., 1])
+                - dyn_circles[None, None, :, 2]
+            )
             min_dist = np.minimum(min_dist, np.min(c_dists, axis=(1, 2)))
 
         return min_dist

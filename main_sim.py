@@ -257,7 +257,11 @@ class MainSimWindow(QMainWindow):
                 )
             }
 
-        self.scheduler.step(SIM_DT, manual_inputs=manual_inputs)
+        self.scheduler.step(
+            SIM_DT,
+            manual_inputs=manual_inputs,
+            debug_robot_id=self._active_robot_id or "",
+        )
         self._sync_ui()
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:

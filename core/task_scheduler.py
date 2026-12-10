@@ -656,8 +656,8 @@ class TaskScheduler:
         self,
         idle_robots: list[OmniRobot],
         target: Point2D,
-    ) -> OmniRobot:
-        """Pick the closest idle robot that has a clear path around other parked robots."""
+    ) -> tuple[OmniRobot, PlanResult | None]:
+        """Pick the closest idle robot with a clear path, returning (robot, plan_result)."""
         ordered = sorted(idle_robots, key=lambda r: r.position.distance_to(target))
         for candidate in ordered:
             aware_grid = self._planning_grid_for(candidate)
@@ -669,8 +669,8 @@ class TaskScheduler:
                 snap_goal_to_free=True,
             )
             if res.success:
-                return candidate
-        return ordered[0]
+                return candidate, res
+        return ordered[0], None
 
     def _dispatch_idle_robots(self) -> None:
         idle_robots = [r for r in self.robots if r.state == RobotState.IDLE_IN_PARKING]
@@ -690,7 +690,7 @@ class TaskScheduler:
                 cy = sum(wp.y for wp in wps) / len(wps)
                 pickup_ref = Point2D(cx, cy)
                 while ready_count > enroute_capacity and idle_robots:
-                    robot = self._select_unblocked_idle_robot(idle_robots, pickup_ref)
+                    robot, _ = self._select_unblocked_idle_robot(idle_robots, pickup_ref)
                     idle_robots.remove(robot)
                     self._acquire_pickup_or_wait(robot)
                     enroute_capacity += ROBOT_TRAY_CAPACITY - len(robot.tray)
@@ -715,7 +715,7 @@ class TaskScheduler:
                 break
             table = self._tables_by_id[tid]
             wp = table.service_waypoint
-            robot = self._select_unblocked_idle_robot(idle_robots, wp)
+            robot, pre_plan = self._select_unblocked_idle_robot(idle_robots, wp)
             idle_robots.remove(robot)
 
             self._release_parking_slot(robot.id)
@@ -725,7 +725,12 @@ class TaskScheduler:
             robot.waypoint_blocked_timer = 0.0
             robot.state = RobotState.MOVING_TO_TABLE_ORDER
             self.table_order_robot[tid] = robot.id
-            self._plan_robot_to(robot, wp)
+            if pre_plan is not None:
+                robot.global_path = list(pre_plan.path)
+                robot.last_plan_time_ms = pre_plan.plan_time_ms
+                robot.last_visited_nodes = pre_plan.visited_nodes
+            else:
+                self._plan_robot_to(robot, wp)
 
     def _check_table_arrival(
         self,
@@ -916,6 +921,7 @@ class TaskScheduler:
         dt: float = SIM_DT,
         *,
         manual_inputs: Mapping[str, ManualKeyInput] | None = None,
+        debug_robot_id: str | None = None,
     ) -> None:
         """Advance the entire simulation by dt seconds."""
         _require_non_negative_finite(dt, "dt")
@@ -955,14 +961,14 @@ class TaskScheduler:
 
         for robot in self.robots:
             other_robots = [r for r in self.robots if r.id != robot.id]
-            robot.update_perception(
-                self.lidar,
-                people=all_ppl,
-                other_robots=other_robots,
-                add_noise=self.lidar_noise,
-            )
 
             if robot.is_manual:
+                robot.update_perception(
+                    self.lidar,
+                    people=all_ppl,
+                    other_robots=other_robots,
+                    add_noise=self.lidar_noise,
+                )
                 robot.reset_stuck_state()
                 robot.dwa_trajectories = []
                 if manual_inputs is not None and robot.id in manual_inputs:
@@ -974,6 +980,17 @@ class TaskScheduler:
                 continue
 
             should_move = self._step_robot_fsm(robot, dt)
+            needs_perception = (should_move and bool(robot.global_path)) or (
+                debug_robot_id is None or robot.id == debug_robot_id
+            )
+            if needs_perception:
+                robot.update_perception(
+                    self.lidar,
+                    people=all_ppl,
+                    other_robots=other_robots,
+                    add_noise=self.lidar_noise,
+                )
+
             if should_move and robot.global_path:
                 if robot.recovery_timer > 0.0:
                     robot.recovery_timer = max(0.0, robot.recovery_timer - dt)
@@ -1001,6 +1018,9 @@ class TaskScheduler:
                             robot.last_scan,
                             people=all_ppl,
                             other_robots=other_robots,
+                            store_trajectories=(
+                                debug_robot_id is None or robot.id == debug_robot_id
+                            ),
                         )
                         vx_cmd, vy_cmd, omega_cmd = dwa.vx_body, dwa.vy_body, dwa.omega
             else:
