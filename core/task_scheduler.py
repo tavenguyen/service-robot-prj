@@ -382,6 +382,7 @@ class TaskScheduler:
         robot: OmniRobot,
         *,
         extra_clearance: float = 0.14,
+        include_people: bool = False,
     ) -> GlobalOccupancyGrid:
         """Build a planning grid that also treats other stationary/stuck robots as obstacles."""
         stationary_circles: list[tuple[float, float, float]] = []
@@ -408,10 +409,24 @@ class TaskScheduler:
             if is_stationary:
                 pad = max(extra_clearance, 0.20) if other.stuck_replan_count > 0 else extra_clearance
                 stationary_circles.append((other.x, other.y, other.radius + pad))
+
+        if include_people:
+            for person in self.all_people():
+                if not person.is_dynamic_obstacle:
+                    continue
+                if math.hypot(person.x - robot.x, person.y - robot.y) <= 3.0:
+                    stationary_circles.append((person.x, person.y, person.radius + 0.14))
+
         return self.global_grid.with_extra_circles(stationary_circles)
 
-    def _plan_robot_to(self, robot: OmniRobot, target: Point2D) -> PlanResult:
-        aware_grid = self._planning_grid_for(robot)
+    def _plan_robot_to(
+        self,
+        robot: OmniRobot,
+        target: Point2D,
+        *,
+        include_people: bool = False,
+    ) -> PlanResult:
+        aware_grid = self._planning_grid_for(robot, include_people=include_people)
         result = plan_path(
             aware_grid,
             robot.position,
@@ -419,6 +434,15 @@ class TaskScheduler:
             robot.planner_type,
             snap_goal_to_free=True,
         )
+        if not result.success and include_people:
+            aware_grid = self._planning_grid_for(robot, include_people=False)
+            result = plan_path(
+                aware_grid,
+                robot.position,
+                target,
+                robot.planner_type,
+                snap_goal_to_free=True,
+            )
         if not result.success:
             result = plan_path(
                 self.global_grid,
@@ -433,18 +457,23 @@ class TaskScheduler:
         return result
 
     def _replan_for_current_state(self, robot: OmniRobot) -> PlanResult | None:
+        include_people = robot.stuck_replan_count > 0
         if robot.state in (RobotState.MOVING_TO_TABLE_ORDER, RobotState.DELIVERING_FOOD):
             if robot.target_table_id is not None:
                 table = self._tables_by_id.get(robot.target_table_id)
                 if table is not None:
-                    return self._plan_robot_to(robot, table.service_waypoint)
+                    return self._plan_robot_to(
+                        robot, table.service_waypoint, include_people=include_people
+                    )
             return None
 
         if robot.state == RobotState.AT_PICKUP_COUNTER:
             if robot.assigned_pickup_id is not None:
                 wp = self._pickups_by_id.get(robot.assigned_pickup_id)
                 if wp is not None:
-                    return self._plan_robot_to(robot, Point2D(wp.x, wp.y))
+                    return self._plan_robot_to(
+                        robot, Point2D(wp.x, wp.y), include_people=include_people
+                    )
             return None
 
         if robot.state == RobotState.RETURNING_TO_PICKUP:

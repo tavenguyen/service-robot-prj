@@ -768,3 +768,31 @@ def test_exiting_customer_never_enters_table_bounds_when_blocked() -> None:
             break
 
     assert not flow.is_table_occupied(19)
+
+
+def test_group_of_4_customers_replans_together_when_corridor_blocked_by_robot() -> None:
+    from core.customer_flow import CustomerFlowManager
+    from core.occupancy_grid import GlobalOccupancyGrid
+
+    rmap = load_map(Path("config/maps/vie_restaurant.json"))
+    grid = GlobalOccupancyGrid(rmap)
+    flow = CustomerFlowManager(rmap, grid, rng=np.random.default_rng(309))
+
+    # Group of 4 ENTERING from E2 heading to T15, blocked in the 1.2m bottom corridor by R6.
+    grp = flow.spawn_group_for_table(15, group_size=4, entrance_id="E2", eating_time=5.0)
+    assert grp is not None
+    r6 = _MockRobot(x=6.2, y=0.8, radius=ROBOT_RADIUS)
+
+    for _ in range(1200):
+        flow.step(SIM_DT, table_ready_to_eat=lambda _tid: False, robots=[r6])
+        step_all_people(flow.active_people(), SIM_DT, rmap, robots=[r6])
+        if (
+            not grp.pending_spawns
+            and len(grp.members) == 4
+            and all(m.state == PersonState.SEATED_WAITING for m in grp.members)
+        ):
+            break
+
+    assert not grp.pending_spawns
+    assert len(grp.members) == 4
+    assert all(m.state == PersonState.SEATED_WAITING for m in grp.members)

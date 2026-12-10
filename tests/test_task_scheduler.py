@@ -651,3 +651,26 @@ def test_35_robots_full_parking_bay_maneuver_without_deadlock() -> None:
         if r.position.distance_to(r.assigned_parking_slot) <= 0.35:
             parked_count += 1
     assert parked_count >= 34
+
+
+def test_stuck_robot_replans_around_blocking_people() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(207))
+
+    r = sched.add_robot()
+    assert r is not None
+    r.state = RobotState.MOVING_TO_TABLE_ORDER
+    r.target_table_id = 3
+    r.x, r.y = 6.5, 0.8
+    r.stuck_replan_count = 1
+
+    # Place 2 people blocking the 1.2m bottom corridor (y=0.2..1.4) at x=5.5.
+    p1 = Person(id="P_BLK_1", x=5.5, y=0.6, state=PersonState.ENTERING)
+    p2 = Person(id="P_BLK_2", x=5.5, y=1.1, state=PersonState.ENTERING)
+    sched.roaming_people.extend([p1, p2])
+
+    res = sched._replan_for_current_state(r)
+    assert res is not None and res.success
+    # Replanned path should route around the corridor (y > 1.5), not through x=5.5, y=0.8.
+    assert any(pt.y > 1.5 for pt in res.path)

@@ -501,13 +501,14 @@ def _compute_social_force(
             or other.state in (PersonState.SEATED_WAITING, PersonState.EATING)
         ):
             continue
+        same_group = person.group_id is not None and other.group_id == person.group_id
         _accumulate(
             other.x,
             other.y,
             other.radius,
-            force_range=SOCIAL_FORCE_RANGE,
-            gain=SOCIAL_FORCE_GAIN,
-            tan_weight=SOCIAL_FORCE_TANGENTIAL_WEIGHT,
+            force_range=0.58 if same_group else SOCIAL_FORCE_RANGE,
+            gain=0.12 if same_group else SOCIAL_FORCE_GAIN,
+            tan_weight=0.35 if same_group else SOCIAL_FORCE_TANGENTIAL_WEIGHT,
         )
 
     for robot in robots:

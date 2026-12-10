@@ -316,13 +316,13 @@ class CustomerFlowManager:
             return True
         return False
 
-    def _replan_blocked_member(
+    def _replan_single_member(
         self,
         group: CustomerGroup,
         member: Person,
         robots: Sequence[Any],
     ) -> None:
-        """Replan a stuck customer's A* path around blocking robots to find an alternate route."""
+        """Replan a single customer's A* path around blocking robots to find an alternate route."""
         goal: Point2D | None = None
         if member.state == PersonState.ENTERING:
             table = self._tables_by_id.get(group.table_id)
@@ -386,6 +386,23 @@ class CustomerFlowManager:
             member.stuck_anchor_x = member.x
             member.stuck_anchor_y = member.y
             member.stuck_timer = 0.0
+
+    def _replan_blocked_member(
+        self,
+        group: CustomerGroup,
+        member: Person,
+        robots: Sequence[Any],
+    ) -> None:
+        """Replan a stuck customer and coordinate nearby same-group members to detour together."""
+        self._replan_single_member(group, member, robots)
+        for other in group.members:
+            if (
+                other is member
+                or other.state != member.state
+                or math.hypot(other.x - member.x, other.y - member.y) > 2.0
+            ):
+                continue
+            self._replan_single_member(group, other, robots)
 
     def step(
         self,
