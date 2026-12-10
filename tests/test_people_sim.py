@@ -528,3 +528,52 @@ def test_all_tables_enter_eat_exit_and_reopen_without_getting_stuck(map_rel_path
         # Verify a second group can enter the same table right after the first group exits.
         grp2 = flow.spawn_group_for_table(table.id, group_size=1, eating_time=0.2)
         assert grp2 is not None
+
+
+def test_customer_does_not_walk_through_stationary_or_headon_robot() -> None:
+    rmap = load_map(Path("config/maps/default_map.json"))
+    robot = _MockRobot(x=10.0, y=2.0, radius=ROBOT_RADIUS)
+    customer = Person(
+        id="CUST_AVOID",
+        x=8.0,
+        y=2.0,
+        radius=PERSON_RADIUS,
+        speed=0.7,
+        state=PersonState.EXITING,
+        is_roaming=False,
+        path=[Point2D(12.0, 2.0)],
+    )
+
+    arrived = False
+    for _ in range(200):
+        arrived = step_customer_person(customer, SIM_DT, rmap, robots=[robot])
+        dist = math.hypot(customer.x - robot.x, customer.y - robot.y)
+        assert dist >= customer.radius + robot.radius - 1e-6
+        if arrived:
+            break
+
+    assert arrived
+    assert customer.x > 11.8
+
+
+def test_roaming_person_steers_around_robot_without_triggering_emergency_stop() -> None:
+    from core.models import SAFETY_BRAKE_DISTANCE
+
+    rmap = load_map(Path("config/maps/default_map.json"))
+    robot = _MockRobot(x=10.0, y=2.0, radius=ROBOT_RADIUS)
+    roamer = Person(
+        id="ROAM_AVOID",
+        x=8.2,
+        y=2.0,
+        radius=PERSON_RADIUS,
+        vx=0.5,
+        vy=0.0,
+        speed=0.5,
+        is_roaming=True,
+    )
+    rng = np.random.default_rng(77)
+
+    for _ in range(120):
+        step_roaming_person(roamer, SIM_DT, rmap, robots=[robot], rng=rng, turn_prob_per_sec=0.0)
+        surface_dist_to_robot = math.hypot(roamer.x - robot.x, roamer.y - robot.y) - roamer.radius
+        assert surface_dist_to_robot > SAFETY_BRAKE_DISTANCE

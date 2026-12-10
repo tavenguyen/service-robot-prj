@@ -30,6 +30,12 @@ SOCIAL_FORCE_RANGE: float = 0.9
 SOCIAL_FORCE_GAIN: float = 0.25
 SOCIAL_FORCE_TANGENTIAL_WEIGHT: float = 0.65
 SOCIAL_FORCE_MAX_RATIO: float = 0.85
+ROBOT_SOCIAL_FORCE_RANGE: float = 1.6
+ROBOT_SOCIAL_FORCE_GAIN: float = 0.45
+ROBOT_SOCIAL_FORCE_TANGENTIAL_WEIGHT: float = 1.15
+ROBOT_SOCIAL_FORCE_MAX_RATIO: float = 1.25
+CUSTOMER_ROBOT_CLEARANCE: float = 0.08
+ROBOT_LOOKAHEAD_SEC: float = 0.35
 IGNORE_CHAIR_TOLERANCE: float = 0.05
 _SPAWN_RANDOM_ATTEMPTS: int = 2000
 
@@ -42,6 +48,35 @@ def _robot_pose_and_radius(robot: Any) -> tuple[float, float, float]:
     if radius is None:
         radius = getattr(robot, "r", ROBOT_RADIUS)
     return rx, ry, float(radius)
+
+
+def _robot_world_velocity(robot: Any) -> tuple[float, float]:
+    """Extract world-frame (vx, vy) from an OmniRobot or return (0, 0) if unavailable."""
+    vx = float(getattr(robot, "vx", 0.0))
+    vy = float(getattr(robot, "vy", 0.0))
+    if abs(vx) <= 1e-9 and abs(vy) <= 1e-9:
+        return 0.0, 0.0
+    theta = float(getattr(robot, "theta", 0.0))
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    return vx * cos_t - vy * sin_t, vx * sin_t + vy * cos_t
+
+
+def _min_robot_clearance(
+    x: float,
+    y: float,
+    radius: float,
+    robots: Sequence[Any],
+    clearance: float,
+) -> float:
+    """Return signed minimum clearance from circle (x, y, radius) to all robots."""
+    min_clear = math.inf
+    for robot in robots:
+        rx, ry, r_radius = _robot_pose_and_radius(robot)
+        clear = math.hypot(x - rx, y - ry) - (radius + r_radius + clearance)
+        if clear < min_clear:
+            min_clear = clear
+    return min_clear
 
 
 def _aabb_distance(
@@ -313,6 +348,23 @@ def step_roaming_person(
     if turn_prob_per_sec > 0.0 and float(generator.random()) < min(1.0, turn_prob_per_sec * dt):
         heading += float(generator.uniform(-ROAMING_TURN_PERTURBATION, ROAMING_TURN_PERTURBATION))
 
+    # Steer smoothly around nearby robots before hitting the hard clearance boundary.
+    if robots:
+        des_ux = math.cos(heading)
+        des_uy = math.sin(heading)
+        rep_vx, rep_vy = _compute_social_force(
+            person,
+            des_ux,
+            des_uy,
+            speed,
+            other_people=(),
+            robots=robots,
+        )
+        steer_vx = speed * des_ux + rep_vx
+        steer_vy = speed * des_uy + rep_vy
+        if math.hypot(steer_vx, steer_vy) > 1e-6:
+            heading = math.atan2(steer_vy, steer_vx)
+
     person.vx = speed * math.cos(heading)
     person.vy = speed * math.sin(heading)
 
@@ -325,7 +377,14 @@ def step_roaming_person(
 
     opposite = math.atan2(-person.vy, -person.vx)
     random_angles = generator.uniform(0.0, 2.0 * math.pi, size=ROAMING_MAX_BOUNCE_SAMPLES)
-    candidate_angles = [float(a) for a in random_angles]
+    if robots:
+        # Prefer clear angles closest to the current heading for smooth detours around robots.
+        candidate_angles = sorted(
+            (float(a) for a in random_angles),
+            key=lambda a: abs((a - heading + math.pi) % (2.0 * math.pi) - math.pi),
+        )
+    else:
+        candidate_angles = [float(a) for a in random_angles]
     candidate_angles.append(opposite)
 
     for cand_angle in candidate_angles:
@@ -352,17 +411,26 @@ def _compute_social_force(
     other_people: Sequence[Person],
     robots: Sequence[Any],
 ) -> tuple[float, float]:
-    """Compute light capped repulsive + tangential social force from nearby people and robots."""
+    """Compute capped repulsive + tangential social force from nearby people and robots."""
     rep_vx = 0.0
     rep_vy = 0.0
+    has_nearby_robot = False
 
-    def _accumulate(ox: float, oy: float, obs_radius: float) -> None:
+    def _accumulate(
+        ox: float,
+        oy: float,
+        obs_radius: float,
+        *,
+        force_range: float,
+        gain: float,
+        tan_weight: float,
+    ) -> bool:
         nonlocal rep_vx, rep_vy
         rx = person.x - ox
         ry = person.y - oy
         dist = math.hypot(rx, ry)
-        if dist >= SOCIAL_FORCE_RANGE:
-            return
+        if dist >= force_range:
+            return False
 
         if dist > 1e-6:
             ux = rx / dist
@@ -372,10 +440,10 @@ def _compute_social_force(
             uy = -goal_ux
 
         min_sep = person.radius + obs_radius
-        max_gap = max(SOCIAL_FORCE_RANGE - min_sep, 0.05)
+        max_gap = max(force_range - min_sep, 0.05)
         gap = max(dist - min_sep, 0.02)
         inv_term = max(0.0, (1.0 / gap) - (1.0 / max_gap))
-        mag = SOCIAL_FORCE_GAIN * step_speed * inv_term
+        mag = gain * step_speed * inv_term
 
         rep_vx += mag * ux
         rep_vy += mag * uy
@@ -387,21 +455,44 @@ def _compute_social_force(
                 tx, ty = goal_uy, -goal_ux
             else:
                 tx, ty = -goal_uy, goal_ux
-            tan_mag = SOCIAL_FORCE_TANGENTIAL_WEIGHT * mag * ahead
+            tan_mag = tan_weight * mag * ahead
             rep_vx += tan_mag * tx
             rep_vy += tan_mag * ty
+        return True
 
     for other in other_people:
         if other is person or not other.is_active:
             continue
-        _accumulate(other.x, other.y, other.radius)
+        _accumulate(
+            other.x,
+            other.y,
+            other.radius,
+            force_range=SOCIAL_FORCE_RANGE,
+            gain=SOCIAL_FORCE_GAIN,
+            tan_weight=SOCIAL_FORCE_TANGENTIAL_WEIGHT,
+        )
 
     for robot in robots:
         rx, ry, r_radius = _robot_pose_and_radius(robot)
-        _accumulate(rx, ry, r_radius)
+        rvx, rvy = _robot_world_velocity(robot)
+        pred_x = rx + rvx * ROBOT_LOOKAHEAD_SEC
+        pred_y = ry + rvy * ROBOT_LOOKAHEAD_SEC
+        d_cur = math.hypot(person.x - rx, person.y - ry)
+        d_pred = math.hypot(person.x - pred_x, person.y - pred_y)
+        tx_r, ty_r = (pred_x, pred_y) if d_pred < d_cur else (rx, ry)
+        if _accumulate(
+            tx_r,
+            ty_r,
+            r_radius,
+            force_range=ROBOT_SOCIAL_FORCE_RANGE,
+            gain=ROBOT_SOCIAL_FORCE_GAIN,
+            tan_weight=ROBOT_SOCIAL_FORCE_TANGENTIAL_WEIGHT,
+        ):
+            has_nearby_robot = True
 
     rep_norm = math.hypot(rep_vx, rep_vy)
-    max_rep = SOCIAL_FORCE_MAX_RATIO * step_speed
+    max_ratio = ROBOT_SOCIAL_FORCE_MAX_RATIO if has_nearby_robot else SOCIAL_FORCE_MAX_RATIO
+    max_rep = max_ratio * step_speed
     if rep_norm > max_rep > 0.0:
         scale = max_rep / rep_norm
         rep_vx *= scale
@@ -498,7 +589,22 @@ def step_customer_person(
         vx *= scale
         vy *= scale
 
+    enforce_robot_clearance = bool(robots) and not (
+        is_final_chair_approach and dist_to_final <= 0.6
+    )
+
     def _is_step_allowed(cx: float, cy: float) -> bool:
+        if enforce_robot_clearance:
+            next_r_clear = _min_robot_clearance(
+                cx, cy, person.radius, robots, CUSTOMER_ROBOT_CLEARANCE
+            )
+            if next_r_clear < 0.0:
+                cur_r_clear = _min_robot_clearance(
+                    person.x, person.y, person.radius, robots, CUSTOMER_ROBOT_CLEARANCE
+                )
+                if not (cur_r_clear < 0.0 and next_r_clear > cur_r_clear + 1e-9):
+                    return False
+
         if bypass_chair_table_collision:
             # On final seating approach or initial chair departure, only enforce map bounds and walls
             # so the customer (R=0.25m) can step past a chair placed 0.20m from the table/next chair.
@@ -549,8 +655,30 @@ def step_customer_person(
             person.vx = des_vx
             person.vy = des_vy
         else:
-            person.vx = 0.0
-            person.vy = 0.0
+            # Desired direction is also blocked (e.g. by a robot or wall): try tangential sidesteps.
+            moved_sidestep = False
+            des_angle = math.atan2(des_vy, des_vx)
+            cross_rep = des_vx * rep_vy - des_vy * rep_vx
+            sign_pref = 1.0 if cross_rep >= 0.0 else -1.0
+            for deg in (35.0, 65.0, 95.0, 125.0):
+                for sign in (sign_pref, -sign_pref):
+                    ang = des_angle + sign * math.radians(deg)
+                    svx = step_speed * math.cos(ang)
+                    svy = step_speed * math.sin(ang)
+                    sx = person.x + svx * dt
+                    sy = person.y + svy * dt
+                    if _is_step_allowed(sx, sy):
+                        person.x = sx
+                        person.y = sy
+                        person.vx = svx
+                        person.vy = svy
+                        moved_sidestep = True
+                        break
+                if moved_sidestep:
+                    break
+            if not moved_sidestep:
+                person.vx = 0.0
+                person.vy = 0.0
 
     while (
         person.path
