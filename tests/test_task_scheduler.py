@@ -14,6 +14,10 @@ from core.models import (
     PARKING_SLOT_SPACING,
     ROBOT_TRAY_CAPACITY,
     SIM_DT,
+    STUCK_MAX_REPLANS_BEFORE_RECOVERY,
+    STUCK_PROGRESS_DIST,
+    STUCK_RECOVERY_DURATION,
+    STUCK_TIMEOUT,
     WAYPOINT_BLOCKED_RADIUS,
     DishStatus,
     MenuItem,
@@ -428,3 +432,88 @@ def test_crowded_parking_20_robots_exit_without_deadlock_on_vie_restaurant() -> 
     assert all(o.status == DishStatus.DELIVERED for o in orders)
     for r in sched.robots:
         assert r.last_safety_brake is None or not r.last_safety_brake.emergency_stop
+
+
+def test_stuck_detector_triggers_replan_after_timeout() -> None:
+    sched = _make_scheduler(seed=101)
+    r = sched.add_robot()
+    assert r is not None
+    r.state = RobotState.MOVING_TO_TABLE_ORDER
+    r.target_table_id = sched.rmap.tables[0].id
+
+    assert not sched._update_stuck_detector(r, 0.5)
+    assert r.stuck_replan_count == 0
+
+    # Small jitter below STUCK_PROGRESS_DIST should accumulate stuck_timer.
+    r.x += STUCK_PROGRESS_DIST * 0.25
+    assert not sched._update_stuck_detector(r, STUCK_TIMEOUT - 0.1)
+    assert r.stuck_replan_count == 0
+
+    assert sched._update_stuck_detector(r, 0.2)
+    assert r.stuck_replan_count == 1
+    assert r.stuck_timer == 0.0
+
+
+def test_stuck_detector_resets_when_robot_progresses() -> None:
+    sched = _make_scheduler(seed=102)
+    r = sched.add_robot()
+    assert r is not None
+    assert not sched._update_stuck_detector(r, 0.1)
+    assert not sched._update_stuck_detector(r, STUCK_TIMEOUT * 0.8)
+    r.stuck_replan_count = 1
+
+    # Moving >= STUCK_PROGRESS_DIST resets timer and replan counter.
+    r.x += STUCK_PROGRESS_DIST + 0.02
+    assert not sched._update_stuck_detector(r, 0.1)
+    assert r.stuck_timer == 0.0
+    assert r.stuck_replan_count == 0
+
+
+def test_planning_grid_includes_stalled_moving_robot() -> None:
+    sched = _make_scheduler(seed=103)
+    r1 = sched.add_robot()
+    r2 = sched.add_robot()
+    assert r1 is not None and r2 is not None
+
+    r1.state = RobotState.MOVING_TO_TABLE_ORDER
+    r2.state = RobotState.MOVING_TO_TABLE_ORDER
+    r2.x, r2.y = 8.0, 7.0
+    r2.vx, r2.vy = 0.0, 0.0
+
+    grid = sched._planning_grid_for(r1)
+    assert not grid.is_world_point_free(r2.x, r2.y)
+
+
+def test_stuck_recovery_activates_after_repeated_replans(monkeypatch: pytest.MonkeyPatch) -> None:
+    sched = _make_scheduler(seed=104)
+    r1 = sched.add_robot()
+    r2 = sched.add_robot()
+    assert r1 is not None and r2 is not None
+
+    # r2 has lower priority than r1 (DELIVERING_FOOD > MOVING_TO_TABLE_ORDER) and is right in front.
+    r1.state = RobotState.DELIVERING_FOOD
+    r1.x, r1.y = 8.0, 7.0
+    r2.state = RobotState.MOVING_TO_TABLE_ORDER
+    r2.target_table_id = sched.rmap.tables[0].id
+    r2.x, r2.y, r2.theta = 7.2, 7.0, 0.0
+    r2.global_path = [Point2D(7.2, 7.0), Point2D(10.0, 7.0)]
+
+    # Force DWA to command zero velocity so r2 stays stalled until recovery activates.
+    class _ZeroDWA:
+        vx_body = 0.0
+        vy_body = 0.0
+        omega = 0.0
+
+    monkeypatch.setattr(sched.dwa_planner, "compute_velocity", lambda *a, **kw: _ZeroDWA())
+
+    steps_needed = int(math.ceil((STUCK_TIMEOUT * STUCK_MAX_REPLANS_BEFORE_RECOVERY) / SIM_DT)) + 5
+    for _ in range(steps_needed):
+        sched.step(SIM_DT)
+        if r2.recovery_timer > 0.0:
+            break
+
+    assert r2.stuck_replan_count >= STUCK_MAX_REPLANS_BEFORE_RECOVERY
+    assert 0.0 < r2.recovery_timer <= STUCK_RECOVERY_DURATION
+    vx_rec, vy_rec, _ = sched._compute_stuck_recovery_velocity(r2, [r1])
+    assert math.hypot(vx_rec, vy_rec) > 0.0
+    assert vx_rec < 0.0

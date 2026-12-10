@@ -483,6 +483,11 @@ class OmniRobot:
     assigned_pickup_id: str | None = None
     service_timer: float = 0.0
     waypoint_blocked_timer: float = 0.0
+    stuck_timer: float = 0.0
+    stuck_anchor_x: float | None = None
+    stuck_anchor_y: float | None = None
+    stuck_replan_count: int = 0
+    recovery_timer: float = 0.0
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.id, "OmniRobot.id")
@@ -505,6 +510,8 @@ class OmniRobot:
             self.waypoint_blocked_timer,
             "OmniRobot.waypoint_blocked_timer",
         )
+        _require_non_negative_finite(self.stuck_timer, "OmniRobot.stuck_timer")
+        _require_non_negative_finite(self.recovery_timer, "OmniRobot.recovery_timer")
 
         self.x = float(self.x)
         self.y = float(self.y)
@@ -531,6 +538,14 @@ class OmniRobot:
     def has_tray_space(self) -> bool:
         """Return True when the robot can accept at least one more dish on its tray."""
         return len(self.tray) < ROBOT_TRAY_CAPACITY
+
+    def reset_stuck_state(self) -> None:
+        """Clear stuck-detection anchor, timers, and replan counter."""
+        self.stuck_timer = 0.0
+        self.stuck_anchor_x = None
+        self.stuck_anchor_y = None
+        self.stuck_replan_count = 0
+        self.recovery_timer = 0.0
 
     def enter_manual_mode(self) -> None:
         """Enter MANUAL_OVERRIDE mode, preserving the previous FSM state."""

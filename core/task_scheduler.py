@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from core.customer_flow import CustomerFlowManager
-from core.dwa_planner import DWAConfig, OmniDWAPlanner
+from core.dwa_planner import DWAConfig, OmniDWAPlanner, get_robot_priority
 from core.global_planners import PlanResult, plan_path
 from core.lidar import Lidar2D
 from core.map_io import compute_parking_slots
@@ -23,6 +23,10 @@ from core.models import (
     SAFETY_BRAKE_DISTANCE,
     SERVICE_COUNTDOWN_SECONDS,
     SIM_DT,
+    STUCK_MAX_REPLANS_BEFORE_RECOVERY,
+    STUCK_PROGRESS_DIST,
+    STUCK_RECOVERY_DURATION,
+    STUCK_TIMEOUT,
     WAYPOINT_BLOCKED_RADIUS,
     WAYPOINT_BLOCKED_TIMEOUT,
     DishOrder,
@@ -39,7 +43,7 @@ from core.models import (
     _require_positive_finite,
 )
 from core.occupancy_grid import GlobalOccupancyGrid
-from core.omni_robot import ManualKeyInput, OmniRobot
+from core.omni_robot import ManualKeyInput, OmniRobot, world_to_body_velocity
 from core.people_sim import spawn_roaming_people, step_all_people
 
 WAYPOINT_ARRIVAL_RADIUS: float = 0.25
@@ -265,6 +269,10 @@ class TaskScheduler:
             ):
                 wp = self._pickups_by_id[other.assigned_pickup_id]
                 is_stationary = math.hypot(other.x - wp.x, other.y - wp.y) <= WAYPOINT_ARRIVAL_RADIUS
+            if not is_stationary:
+                is_stationary = (
+                    math.hypot(other.vx, other.vy) <= 0.05 or other.stuck_replan_count > 0
+                )
             if is_stationary:
                 stationary_circles.append((other.x, other.y, other.radius + 0.08))
         return self.global_grid.with_extra_circles(stationary_circles)
@@ -329,6 +337,69 @@ class TaskScheduler:
             return None
 
         return None
+
+    def _update_stuck_detector(self, robot: OmniRobot, dt: float) -> bool:
+        """Track translation progress; return True when robot is stuck for STUCK_TIMEOUT."""
+        if robot.stuck_anchor_x is None or robot.stuck_anchor_y is None:
+            robot.stuck_anchor_x = robot.x
+            robot.stuck_anchor_y = robot.y
+            robot.stuck_timer = 0.0
+            return False
+
+        moved = math.hypot(robot.x - robot.stuck_anchor_x, robot.y - robot.stuck_anchor_y)
+        if moved >= STUCK_PROGRESS_DIST:
+            robot.stuck_anchor_x = robot.x
+            robot.stuck_anchor_y = robot.y
+            robot.stuck_timer = 0.0
+            robot.stuck_replan_count = 0
+            return False
+
+        robot.stuck_timer += dt
+        if robot.stuck_timer >= STUCK_TIMEOUT:
+            robot.stuck_timer = 0.0
+            robot.stuck_replan_count += 1
+            return True
+        return False
+
+    def _compute_stuck_recovery_velocity(
+        self,
+        robot: OmniRobot,
+        other_robots: Sequence[OmniRobot],
+    ) -> tuple[float, float, float]:
+        """Compute a short back-off / yield velocity to break narrow-space deadlocks."""
+        my_prio = get_robot_priority(robot.state)
+        detect_range = self.dwa_planner.config.headon_detect_range
+        blocker: OmniRobot | None = None
+        best_dist = math.inf
+
+        for other in other_robots:
+            dist = math.hypot(other.x - robot.x, other.y - robot.y)
+            if dist <= 1e-6 or dist > detect_range:
+                continue
+            other_prio = get_robot_priority(other.state)
+            should_yield = (other_prio > my_prio) or (
+                other_prio == my_prio and other.id < robot.id
+            )
+            if should_yield and dist < best_dist:
+                best_dist = dist
+                blocker = other
+
+        if blocker is not None:
+            away_x = robot.x - blocker.x
+            away_y = robot.y - blocker.y
+            norm = math.hypot(away_x, away_y)
+            if norm > 1e-6:
+                ux = away_x / norm
+                uy = away_y / norm
+                # Slight right-hand lateral bias to step aside while backing away.
+                right_x = uy
+                right_y = -ux
+                vx_w = 0.35 * (0.8 * ux + 0.6 * right_x)
+                vy_w = 0.35 * (0.8 * uy + 0.6 * right_y)
+                vx_b, vy_b = world_to_body_velocity(vx_w, vy_w, robot.theta)
+                return (vx_b, vy_b, 0.0)
+
+        return (-0.25, 0.0, 0.3)
 
     def set_robot_manual_mode(self, robot_id: str, manual: bool) -> None:
         """Toggle MANUAL_OVERRIDE for a robot; replan immediately when returning to Auto."""
@@ -892,6 +963,7 @@ class TaskScheduler:
             )
 
             if robot.is_manual:
+                robot.reset_stuck_state()
                 robot.dwa_trajectories = []
                 if manual_inputs is not None and robot.id in manual_inputs:
                     robot.step_manual(
@@ -903,15 +975,36 @@ class TaskScheduler:
 
             should_move = self._step_robot_fsm(robot, dt)
             if should_move and robot.global_path:
-                dwa = self.dwa_planner.compute_velocity(
-                    robot,
-                    robot.global_path,
-                    robot.last_scan,
-                    people=all_ppl,
-                    other_robots=other_robots,
-                )
-                vx_cmd, vy_cmd, omega_cmd = dwa.vx_body, dwa.vy_body, dwa.omega
+                if robot.recovery_timer > 0.0:
+                    robot.recovery_timer = max(0.0, robot.recovery_timer - dt)
+                    robot.dwa_trajectories = []
+                    vx_cmd, vy_cmd, omega_cmd = self._compute_stuck_recovery_velocity(
+                        robot, other_robots
+                    )
+                    if robot.recovery_timer <= 0.0:
+                        self._replan_for_current_state(robot)
+                else:
+                    if self._update_stuck_detector(robot, dt):
+                        self._replan_for_current_state(robot)
+                        if robot.stuck_replan_count >= STUCK_MAX_REPLANS_BEFORE_RECOVERY:
+                            robot.recovery_timer = STUCK_RECOVERY_DURATION
+
+                    if robot.recovery_timer > 0.0:
+                        robot.dwa_trajectories = []
+                        vx_cmd, vy_cmd, omega_cmd = self._compute_stuck_recovery_velocity(
+                            robot, other_robots
+                        )
+                    else:
+                        dwa = self.dwa_planner.compute_velocity(
+                            robot,
+                            robot.global_path,
+                            robot.last_scan,
+                            people=all_ppl,
+                            other_robots=other_robots,
+                        )
+                        vx_cmd, vy_cmd, omega_cmd = dwa.vx_body, dwa.vy_body, dwa.omega
             else:
+                robot.reset_stuck_state()
                 robot.dwa_trajectories = []
                 vx_cmd, vy_cmd, omega_cmd = 0.0, 0.0, 0.0
 
