@@ -182,23 +182,80 @@ class TaskScheduler:
                 return robot
         return None
 
-    def _allocate_parking_slot(self, robot_id: str) -> Point2D | None:
-        for idx, holder in self.reserved_slots.items():
-            if holder == robot_id:
-                return self.parking_slots[idx]
+    def _is_parking_slot_blocked(self, robot: OmniRobot, slot: Point2D) -> bool:
+        """Return True if another robot is physically occupying or blocking `slot`."""
+        for other in self.robots:
+            if other is robot:
+                continue
+            if math.hypot(other.x - slot.x, other.y - slot.y) <= (
+                robot.radius + other.radius + 0.08
+            ):
+                return True
+        return False
+
+    def _allocate_parking_slot(
+        self,
+        robot_id: str,
+        *,
+        excluded_indices: set[int] | None = None,
+        prefer_nearest: bool = False,
+    ) -> Point2D | None:
+        if not excluded_indices:
+            for idx, holder in self.reserved_slots.items():
+                if holder == robot_id:
+                    return self.parking_slots[idx]
 
         free_indices = [
             idx
             for idx in range(len(self.parking_slots) - 1, -1, -1)
             if idx not in self.reserved_slots
+            and (excluded_indices is None or idx not in excluded_indices)
         ]
         if not free_indices:
             return None
 
         robot = self.get_robot(robot_id)
         if robot is not None:
+            unblocked = [
+                idx
+                for idx in free_indices
+                if not self._is_parking_slot_blocked(robot, self.parking_slots[idx])
+            ]
+            candidates = unblocked if unblocked else free_indices
+            if prefer_nearest:
+                candidates = sorted(
+                    candidates,
+                    key=lambda idx: robot.position.distance_to(self.parking_slots[idx]),
+                )
+
+            parking_grid = self._planning_grid_for(robot, extra_clearance=0.22)
+            best_idx: int | None = None
+            best_len = math.inf
+            for idx in candidates:
+                slot = self.parking_slots[idx]
+                if prefer_nearest and robot.position.distance_to(slot) >= best_len:
+                    break
+                res = plan_path(
+                    parking_grid,
+                    robot.position,
+                    slot,
+                    robot.planner_type,
+                    snap_goal_to_free=False,
+                )
+                if res.success:
+                    if not prefer_nearest:
+                        self.reserved_slots[idx] = robot_id
+                        return slot
+                    if res.path_length < best_len:
+                        best_len = res.path_length
+                        best_idx = idx
+            if best_idx is not None:
+                self.reserved_slots[best_idx] = robot_id
+                return self.parking_slots[best_idx]
+
+            # Fallback with standard clearance if parking bay is tightly packed.
             aware_grid = self._planning_grid_for(robot)
-            for idx in free_indices:
+            for idx in candidates:
                 slot = self.parking_slots[idx]
                 res = plan_path(
                     aware_grid,
@@ -211,9 +268,41 @@ class TaskScheduler:
                     self.reserved_slots[idx] = robot_id
                     return slot
 
+            fallback_idx = candidates[0]
+            self.reserved_slots[fallback_idx] = robot_id
+            return self.parking_slots[fallback_idx]
+
         deepest_idx = free_indices[0]
         self.reserved_slots[deepest_idx] = robot_id
         return self.parking_slots[deepest_idx]
+
+    def _reallocate_parking_slot_if_blocked(
+        self,
+        robot: OmniRobot,
+        *,
+        force_switch: bool = False,
+    ) -> Point2D | None:
+        """Release a blocked/congested slot and switch to a clear, reachable parking slot."""
+        old_indices = {
+            idx for idx, holder in self.reserved_slots.items() if holder == robot.id
+        }
+        if (
+            not force_switch
+            and robot.assigned_parking_slot is not None
+            and not self._is_parking_slot_blocked(robot, robot.assigned_parking_slot)
+        ):
+            return robot.assigned_parking_slot
+
+        self._release_parking_slot(robot.id)
+        new_slot = self._allocate_parking_slot(
+            robot.id,
+            excluded_indices=old_indices if force_switch else None,
+            prefer_nearest=force_switch,
+        )
+        if new_slot is None:
+            new_slot = self._allocate_parking_slot(robot.id, prefer_nearest=force_switch)
+        robot.assigned_parking_slot = new_slot
+        return new_slot
 
     def _release_parking_slot(self, robot_id: str) -> None:
         for idx in [k for k, holder in self.reserved_slots.items() if holder == robot_id]:
@@ -273,7 +362,12 @@ class TaskScheduler:
         self.robots.remove(robot)
         return True
 
-    def _planning_grid_for(self, robot: OmniRobot) -> GlobalOccupancyGrid:
+    def _planning_grid_for(
+        self,
+        robot: OmniRobot,
+        *,
+        extra_clearance: float = 0.08,
+    ) -> GlobalOccupancyGrid:
         """Build a planning grid that also treats other stationary robots as obstacles."""
         stationary_circles: list[tuple[float, float, float]] = []
         for other in self.robots:
@@ -297,7 +391,7 @@ class TaskScheduler:
                     math.hypot(other.vx, other.vy) <= 0.05 or other.stuck_replan_count > 0
                 )
             if is_stationary:
-                stationary_circles.append((other.x, other.y, other.radius + 0.08))
+                stationary_circles.append((other.x, other.y, other.radius + extra_clearance))
         return self.global_grid.with_extra_circles(stationary_circles)
 
     def _plan_robot_to(self, robot: OmniRobot, target: Point2D) -> PlanResult:
@@ -351,6 +445,12 @@ class TaskScheduler:
             return None
 
         if robot.state in (RobotState.IDLE_IN_PARKING, RobotState.WAITING_PICKUP_SLOT):
+            if (
+                robot.assigned_parking_slot is None
+                or self._is_parking_slot_blocked(robot, robot.assigned_parking_slot)
+                or robot.stuck_replan_count > 0
+            ):
+                self._reallocate_parking_slot_if_blocked(robot, force_switch=True)
             if (
                 robot.assigned_parking_slot is not None
                 and robot.position.distance_to(robot.assigned_parking_slot) > PARKING_ARRIVAL_RADIUS
@@ -1026,6 +1126,15 @@ class TaskScheduler:
                 )
 
             if should_move and robot.global_path:
+                if (
+                    robot.state in (RobotState.IDLE_IN_PARKING, RobotState.WAITING_PICKUP_SLOT)
+                    and robot.assigned_parking_slot is not None
+                    and self._is_parking_slot_blocked(robot, robot.assigned_parking_slot)
+                ):
+                    self._reallocate_parking_slot_if_blocked(robot, force_switch=True)
+                    if robot.assigned_parking_slot is not None:
+                        self._plan_robot_to(robot, robot.assigned_parking_slot)
+
                 if robot.recovery_timer > 0.0:
                     robot.recovery_timer = max(0.0, robot.recovery_timer - dt)
                     robot.dwa_trajectories = []

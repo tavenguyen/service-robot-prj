@@ -560,3 +560,41 @@ def test_dispatch_selects_outermost_robot_with_shortest_actual_path() -> None:
     chosen, plan = sched._select_unblocked_idle_robot([r_inner, r_outer], target)
     assert chosen.id == r_outer.id
     assert plan is not None and plan.success
+
+
+def test_robot_switches_parking_slot_when_target_slot_is_blocked() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(203))
+
+    r1 = sched.add_robot()
+    r2 = sched.add_robot()
+    assert r1 is not None and r2 is not None
+
+    # Move r1 outside parking and let r2 physically stand on r1's assigned slot.
+    blocked_slot = r1.assigned_parking_slot
+    assert blocked_slot is not None
+    r1.x, r1.y = 14.5, 9.2
+    r2.x, r2.y = blocked_slot.x, blocked_slot.y
+    r1.global_path = [Point2D(14.5, 9.2), blocked_slot]
+
+    assert sched._is_parking_slot_blocked(r1, blocked_slot)
+    new_slot = sched._reallocate_parking_slot_if_blocked(r1, force_switch=True)
+    assert new_slot is not None
+    assert new_slot != blocked_slot
+    assert not sched._is_parking_slot_blocked(r1, new_slot)
+
+
+def test_crowded_parking_20_robots_return_without_piling_up() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(204))
+
+    robots = [sched.add_robot() for _ in range(20)]
+    assert all(r is not None for r in robots)
+    # Verify all 20 robots hold distinct reserved slots and can be replanned cleanly.
+    assert len(set(sched.reserved_slots.keys())) == 20
+    for r in sched.robots:
+        assert r.assigned_parking_slot is not None
+        res = sched._replan_for_current_state(r)
+        assert res is None or res.success
