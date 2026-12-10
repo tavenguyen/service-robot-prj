@@ -577,3 +577,34 @@ def test_roaming_person_steers_around_robot_without_triggering_emergency_stop() 
         step_roaming_person(roamer, SIM_DT, rmap, robots=[robot], rng=rng, turn_prob_per_sec=0.0)
         surface_dist_to_robot = math.hypot(roamer.x - robot.x, roamer.y - robot.y) - roamer.radius
         assert surface_dist_to_robot > SAFETY_BRAKE_DISTANCE
+
+
+def test_customer_headon_avoidance_is_smooth_without_sign_flip_oscillation() -> None:
+    rmap = load_map(Path("config/maps/default_map.json"))
+    robot = _MockRobot(x=10.0, y=2.0, radius=ROBOT_RADIUS)
+    customer = Person(
+        id="CUST_SMOOTH",
+        x=7.8,
+        y=2.0,
+        radius=PERSON_RADIUS,
+        speed=0.7,
+        state=PersonState.EXITING,
+        is_roaming=False,
+        path=[Point2D(8.5, 2.0), Point2D(9.5, 2.0), Point2D(10.5, 2.0), Point2D(12.2, 2.0)],
+    )
+
+    vy_signs: list[int] = []
+    for _ in range(160):
+        arrived = step_customer_person(customer, SIM_DT, rmap, robots=[robot])
+        if abs(customer.vy) > 0.05:
+            sign = 1 if customer.vy > 0.0 else -1
+            if not vy_signs or vy_signs[-1] != sign:
+                vy_signs.append(sign)
+        if arrived:
+            break
+
+    # Going around one side of the robot may curve out then back in (at most 2 sign changes),
+    # never rapid frame-by-frame left-right oscillation.
+    sign_flips = max(0, len(vy_signs) - 1)
+    assert sign_flips <= 2
+    assert customer.x > 11.8

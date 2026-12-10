@@ -36,6 +36,9 @@ ROBOT_SOCIAL_FORCE_TANGENTIAL_WEIGHT: float = 1.15
 ROBOT_SOCIAL_FORCE_MAX_RATIO: float = 1.25
 CUSTOMER_ROBOT_CLEARANCE: float = 0.08
 ROBOT_LOOKAHEAD_SEC: float = 0.35
+CUSTOMER_VEL_SMOOTH_RATE: float = 8.0
+ROAMING_MAX_STEER_RATE: float = 2.8
+TANGENTIAL_HYSTERESIS_BAND: float = 0.15
 IGNORE_CHAIR_TOLERANCE: float = 0.05
 _SPAWN_RANDOM_ATTEMPTS: int = 2000
 
@@ -363,7 +366,13 @@ def step_roaming_person(
         steer_vx = speed * des_ux + rep_vx
         steer_vy = speed * des_uy + rep_vy
         if math.hypot(steer_vx, steer_vy) > 1e-6:
-            heading = math.atan2(steer_vy, steer_vx)
+            target_heading = math.atan2(steer_vy, steer_vx)
+            diff = (target_heading - heading + math.pi) % (2.0 * math.pi) - math.pi
+            max_step_turn = ROAMING_MAX_STEER_RATE * dt
+            if abs(diff) > max_step_turn:
+                heading += math.copysign(max_step_turn, diff)
+            else:
+                heading = target_heading
 
     person.vx = speed * math.cos(heading)
     person.vy = speed * math.sin(heading)
@@ -451,7 +460,14 @@ def _compute_social_force(
         ahead = (-ux) * goal_ux + (-uy) * goal_uy
         if ahead > 0.0:
             cross = goal_ux * (-uy) - goal_uy * (-ux)
-            if cross >= 0.0:
+            if abs(cross) <= TANGENTIAL_HYSTERESIS_BAND:
+                cur_cross = goal_ux * person.vy - goal_uy * person.vx
+                if cur_cross > 0.05:
+                    tx, ty = -goal_uy, goal_ux
+                else:
+                    # Default to right-hand rule when nearly head-on.
+                    tx, ty = goal_uy, -goal_ux
+            elif cross > 0.0:
                 tx, ty = goal_uy, -goal_ux
             else:
                 tx, ty = -goal_uy, goal_ux
@@ -533,6 +549,29 @@ def step_customer_person(
     if dt == 0.0:
         return False
 
+    # Prune waypoints that were passed laterally or are blocked by a robot while detouring.
+    while len(person.path) > 1 and not (
+        person.state == PersonState.ENTERING
+        and ignore_chair_pos is not None
+        and math.hypot(person.path[-1].x - person.x, person.path[-1].y - person.y) <= 1.8
+    ):
+        p0 = person.path[0]
+        p1 = person.path[1]
+        d_p0 = math.hypot(p0.x - person.x, p0.y - person.y)
+        p0_blocked_by_robot = bool(robots) and d_p0 <= 1.4 and (
+            _min_robot_clearance(p0.x, p0.y, person.radius, robots, CUSTOMER_ROBOT_CLEARANCE)
+            < 0.10
+        )
+        if p0_blocked_by_robot:
+            person.path.pop(0)
+            continue
+        if d_p0 > 0.55:
+            break
+        if (p0.x - person.x) * (p1.x - p0.x) + (p0.y - person.y) * (p1.y - p0.y) < 0.0:
+            person.path.pop(0)
+        else:
+            break
+
     target = person.path[0]
     dx_goal = target.x - person.x
     dy_goal = target.y - person.y
@@ -592,6 +631,41 @@ def step_customer_person(
     enforce_robot_clearance = bool(robots) and not (
         is_final_chair_approach and dist_to_final <= 0.6
     )
+
+    if enforce_robot_clearance:
+        # Project out inward velocity when skimming a robot's clearance shell for smooth gliding.
+        for robot in robots:
+            rx, ry, r_radius = _robot_pose_and_radius(robot)
+            dx_r = person.x - rx
+            dy_r = person.y - ry
+            dist_r = math.hypot(dx_r, dy_r)
+            shell_r = person.radius + r_radius + CUSTOMER_ROBOT_CLEARANCE
+            if 1e-6 < dist_r <= shell_r + 0.12:
+                nx_r = dx_r / dist_r
+                ny_r = dy_r / dist_r
+                vn = vx * nx_r + vy * ny_r
+                if vn < 0.0:
+                    vx -= vn * nx_r
+                    vy -= vn * ny_r
+                    if math.hypot(vx, vy) < 0.25 * step_speed:
+                        t1x, t1y = -ny_r, nx_r
+                        t2x, t2y = ny_r, -nx_r
+                        if (t1x * person.vx + t1y * person.vy) >= (t2x * person.vx + t2y * person.vy):
+                            tx_g, ty_g = t1x, t1y
+                        else:
+                            tx_g, ty_g = t2x, t2y
+                        vx += 0.5 * step_speed * tx_g
+                        vy += 0.5 * step_speed * ty_g
+
+    if not bypass_chair_table_collision and math.hypot(person.vx, person.vy) > 1e-6:
+        alpha = min(1.0, CUSTOMER_VEL_SMOOTH_RATE * dt)
+        vx = (1.0 - alpha) * person.vx + alpha * vx
+        vy = (1.0 - alpha) * person.vy + alpha * vy
+        sm_norm = math.hypot(vx, vy)
+        if sm_norm > 1e-6:
+            target_spd = min(speed, max(math.hypot(des_vx, des_vy), sm_norm))
+            vx = vx / sm_norm * target_spd
+            vy = vy / sm_norm * target_spd
 
     def _is_step_allowed(cx: float, cy: float) -> bool:
         if enforce_robot_clearance:
@@ -658,8 +732,12 @@ def step_customer_person(
             # Desired direction is also blocked (e.g. by a robot or wall): try tangential sidesteps.
             moved_sidestep = False
             des_angle = math.atan2(des_vy, des_vx)
-            cross_rep = des_vx * rep_vy - des_vy * rep_vx
-            sign_pref = 1.0 if cross_rep >= 0.0 else -1.0
+            cur_cross = des_vx * person.vy - des_vy * person.vx
+            if abs(cur_cross) > 0.05:
+                sign_pref = 1.0 if cur_cross > 0.0 else -1.0
+            else:
+                cross_rep = des_vx * rep_vy - des_vy * rep_vx
+                sign_pref = 1.0 if cross_rep >= 0.0 else -1.0
             for deg in (35.0, 65.0, 95.0, 125.0):
                 for sign in (sign_pref, -sign_pref):
                     ang = des_angle + sign * math.radians(deg)
