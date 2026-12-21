@@ -114,11 +114,30 @@ class Lidar2D:
         dx = np.cos(world_angles)
         dy = np.sin(world_angles)
 
+        r_max = self.max_range
         min_t = np.full(self.num_rays, np.inf, dtype=np.float64)
 
         if self._static_boxes.shape[0] > 0:
-            t_boxes = self._raycast_boxes(ox, oy, dx, dy, self._static_boxes)
-            min_t = np.minimum(min_t, t_boxes)
+            b = self._static_boxes
+            box_mask = (
+                (b[:, 2] >= ox - r_max)
+                & (b[:, 0] <= ox + r_max)
+                & (b[:, 3] >= oy - r_max)
+                & (b[:, 1] <= oy + r_max)
+            )
+            if np.any(box_mask):
+                t_boxes = self._raycast_boxes(ox, oy, dx, dy, b[box_mask])
+                min_t = np.minimum(min_t, t_boxes)
+
+        static_circles: np.ndarray | None = None
+        if self._static_circles.shape[0] > 0:
+            sc = self._static_circles
+            cdx = sc[:, 0] - ox
+            cdy = sc[:, 1] - oy
+            limit = r_max + sc[:, 2]
+            circ_mask = (cdx * cdx + cdy * cdy) <= (limit * limit)
+            if np.any(circ_mask):
+                static_circles = sc[circ_mask]
 
         dynamic_circles = self._collect_dynamic_circles(
             ox,
@@ -126,11 +145,12 @@ class Lidar2D:
             people=people,
             other_robots=other_robots,
             include_seated_people=include_seated_people,
+            max_range=r_max,
         )
-        if self._static_circles.shape[0] > 0 and dynamic_circles.shape[0] > 0:
-            all_circles = np.vstack((self._static_circles, dynamic_circles))
-        elif self._static_circles.shape[0] > 0:
-            all_circles = self._static_circles
+        if static_circles is not None and dynamic_circles.shape[0] > 0:
+            all_circles = np.vstack((static_circles, dynamic_circles))
+        elif static_circles is not None:
+            all_circles = static_circles
         else:
             all_circles = dynamic_circles
 
@@ -245,26 +265,41 @@ class Lidar2D:
         people: Sequence[Person],
         other_robots: Sequence[CircleObstacle | Any],
         include_seated_people: bool,
+        max_range: float = math.inf,
     ) -> np.ndarray:
         """Collect (x, y, radius) circles for active dynamic people and other robots."""
         circles: list[tuple[float, float, float]] = []
 
         for person in people:
             if include_seated_people:
-                if person.is_active:
-                    circles.append((person.x, person.y, person.radius))
-            elif person.is_dynamic_obstacle:
-                circles.append((person.x, person.y, person.radius))
+                if not person.is_active:
+                    continue
+            elif not person.is_dynamic_obstacle:
+                continue
+            px = person.x
+            py = person.y
+            pr = person.radius
+            pdx = px - ox
+            pdy = py - oy
+            limit = max_range + pr
+            if pdx * pdx + pdy * pdy <= limit * limit:
+                circles.append((px, py, pr))
 
         for robot in other_robots:
             rx = float(robot.x)
             ry = float(robot.y)
-            if math.hypot(rx - ox, ry - oy) <= 1e-6:
+            rdx = rx - ox
+            rdy = ry - oy
+            dist_sq = rdx * rdx + rdy * rdy
+            if dist_sq <= 1e-12:
                 continue
             radius = getattr(robot, "radius", None)
             if radius is None:
                 radius = robot.r
-            circles.append((rx, ry, float(radius)))
+            rr = float(radius)
+            limit = max_range + rr
+            if dist_sq <= limit * limit:
+                circles.append((rx, ry, rr))
 
         return (
             np.asarray(circles, dtype=np.float64)

@@ -229,7 +229,11 @@ class SimCanvas(QWidget):
             if order.table_id == table_id and order.status != DishStatus.DELIVERED
         )
 
-    def _table_status_colors(self, table: Table) -> tuple[QColor, QColor]:
+    def _table_status_colors(
+        self,
+        table: Table,
+        active_counts: dict[int, int] | None = None,
+    ) -> tuple[QColor, QColor]:
         """Return (fill_color, border_color) based on customer & order state."""
         if self._scheduler is not None:
             group_id = self._scheduler.customer_flow.table_to_group.get(table.id)
@@ -240,7 +244,11 @@ class SimCanvas(QWidget):
             )
             if group is not None and group.is_eating:
                 return QColor("#C8E6C9"), QColor("#2E7D32")
-            active_dishes = self._table_active_dish_count(table.id)
+            active_dishes = (
+                active_counts.get(table.id, 0)
+                if active_counts is not None
+                else self._table_active_dish_count(table.id)
+            )
             if group is not None or active_dishes > 0:
                 return QColor("#FFE0B2"), QColor("#EF6C00")
         return QColor("#D7CCC8"), QColor("#6D4C41")
@@ -342,12 +350,16 @@ class SimCanvas(QWidget):
 
         active_robot = self._active_robot()
 
+        active_counts: dict[int, int] = {}
+        for order in self._scheduler.active_orders():
+            active_counts[order.table_id] = active_counts.get(order.table_id, 0) + 1
+
         # 3. Local Occupancy Grid layer (8m x 8m around active_robot)
         if self._debug.local_grid and active_robot is not None:
             self._draw_local_grid(painter, active_robot)
 
         # 5b. Tables & Chairs (with live occupancy & order count badges)
-        self._draw_tables_and_chairs(painter, rmap)
+        self._draw_tables_and_chairs(painter, rmap, active_counts)
 
         # 6. Planned Path layer
         if self._debug.planned_path:
@@ -506,7 +518,12 @@ class SimCanvas(QWidget):
             rect = self._transform.world_rect_to_screen(wall.x, wall.y, wall.w, wall.h)
             painter.drawRect(rect)
 
-    def _draw_tables_and_chairs(self, painter: QPainter, rmap: RestaurantMap) -> None:
+    def _draw_tables_and_chairs(
+        self,
+        painter: QPainter,
+        rmap: RestaurantMap,
+        active_counts: dict[int, int] | None = None,
+    ) -> None:
         scale = self._transform.scale
         for table in rmap.tables:
             # Chairs
@@ -518,7 +535,7 @@ class SimCanvas(QWidget):
                 painter.drawEllipse(cpt, r_px, r_px)
 
             # Table body
-            fill, border = self._table_status_colors(table)
+            fill, border = self._table_status_colors(table, active_counts)
             trect = self._transform.world_center_rect_to_screen(
                 table.x, table.y, table.w, table.h
             )
@@ -532,7 +549,11 @@ class SimCanvas(QWidget):
             painter.drawText(trect, Qt.AlignCenter, f"T{table.id}")
 
             # Active dish count badge
-            active_dishes = self._table_active_dish_count(table.id)
+            active_dishes = (
+                active_counts.get(table.id, 0)
+                if active_counts is not None
+                else self._table_active_dish_count(table.id)
+            )
             if active_dishes > 0:
                 badge_r = 9.0
                 badge_center = QPointF(trect.right() - 4.0, trect.top() + 4.0)

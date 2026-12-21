@@ -111,6 +111,17 @@ def _run_grid_search(
     res = grid.resolution
     occ = grid.grid
     use_astar = algorithm == PlannerType.ASTAR
+    cell_free = CELL_FREE
+    occ_flat = occ.tobytes() if occ.dtype == np.uint8 else occ.astype(np.uint8).tobytes()
+    cost_flat: list[float] | None = (
+        cost_map.astype(np.float64, copy=False).ravel(order="C").tolist()
+        if cost_map is not None
+        else None
+    )
+
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+    hypot = math.hypot
 
     start_r, start_c = start_cell
     goal_r, goal_c = goal_cell
@@ -124,27 +135,28 @@ def _run_grid_search(
     closed = bytearray(total_cells)
 
     g_score[start_idx] = 0.0
-    h0 = math.hypot(start_r - goal_r, start_c - goal_c) * res if use_astar else 0.0
+    h0 = hypot(start_r - goal_r, start_c - goal_c) * res if use_astar else 0.0
     open_heap: list[tuple[float, float, int]] = [(h0, h0, start_idx)]
 
     cardinal_cost = res
     diagonal_cost = math.sqrt(2.0) * res
+    # (dr, dc, 1D index offset, step_cost, corner_adj1_offset, corner_adj2_offset)
     directions = (
-        (-1, 0, cardinal_cost, False),
-        (1, 0, cardinal_cost, False),
-        (0, -1, cardinal_cost, False),
-        (0, 1, cardinal_cost, False),
-        (-1, -1, diagonal_cost, True),
-        (-1, 1, diagonal_cost, True),
-        (1, -1, diagonal_cost, True),
-        (1, 1, diagonal_cost, True),
+        (-1, 0, -cols, cardinal_cost, 0, 0),
+        (1, 0, cols, cardinal_cost, 0, 0),
+        (0, -1, -1, cardinal_cost, 0, 0),
+        (0, 1, 1, cardinal_cost, 0, 0),
+        (-1, -1, -cols - 1, diagonal_cost, -cols, -1),
+        (-1, 1, -cols + 1, diagonal_cost, -cols, 1),
+        (1, -1, cols - 1, diagonal_cost, cols, -1),
+        (1, 1, cols + 1, diagonal_cost, cols, 1),
     )
 
     visited_nodes = 0
     found = False
 
     while open_heap:
-        _, _, cur_idx = heapq.heappop(open_heap)
+        _, _, cur_idx = heappop(open_heap)
         if closed[cur_idx]:
             continue
         closed[cur_idx] = 1
@@ -157,27 +169,34 @@ def _run_grid_search(
         r, c = divmod(cur_idx, cols)
         g_cur = g_score[cur_idx]
 
-        for dr, dc, step_cost, is_diag in directions:
+        for dr, dc, d_idx, step_cost, adj1, adj2 in directions:
             nr = r + dr
+            if nr < 0 or nr >= rows:
+                continue
             nc = c + dc
-            if not (0 <= nr < rows and 0 <= nc < cols):
+            if nc < 0 or nc >= cols:
                 continue
-            if occ[nr, nc] != CELL_FREE:
+            n_idx = cur_idx + d_idx
+            if occ_flat[n_idx] != cell_free or closed[n_idx]:
                 continue
-            if is_diag and occ[r + dr, c] != CELL_FREE and occ[r, c + dc] != CELL_FREE:
+            if (
+                adj1
+                and occ_flat[cur_idx + adj1] != cell_free
+                and occ_flat[cur_idx + adj2] != cell_free
+            ):
                 continue
 
-            n_idx = nr * cols + nc
-            if closed[n_idx]:
-                continue
-
-            extra_cost = float(cost_map[nr, nc]) if cost_map is not None else 0.0
-            tentative_g = g_cur + step_cost + extra_cost
+            tentative_g = g_cur + step_cost
+            if cost_flat is not None:
+                tentative_g += cost_flat[n_idx]
             if tentative_g < g_score[n_idx]:
                 g_score[n_idx] = tentative_g
                 parent[n_idx] = cur_idx
-                h = math.hypot(nr - goal_r, nc - goal_c) * res if use_astar else 0.0
-                heapq.heappush(open_heap, (tentative_g + h, h, n_idx))
+                if use_astar:
+                    h = hypot(nr - goal_r, nc - goal_c) * res
+                    heappush(open_heap, (tentative_g + h, h, n_idx))
+                else:
+                    heappush(open_heap, (tentative_g, 0.0, n_idx))
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if not found:

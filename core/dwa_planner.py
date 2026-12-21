@@ -185,6 +185,10 @@ class OmniDWAPlanner:
 
     def __init__(self, config: DWAConfig | None = None) -> None:
         self.config: DWAConfig = config if config is not None else DWAConfig()
+        cfg = self.config
+        self._unit_vx: np.ndarray = np.linspace(0.0, 1.0, cfg.vx_samples, dtype=np.float64)
+        self._unit_vy: np.ndarray = np.linspace(0.0, 1.0, cfg.vy_samples, dtype=np.float64)
+        self._unit_omega: np.ndarray = np.linspace(0.0, 1.0, cfg.omega_samples, dtype=np.float64)
 
     def compute_velocity(
         self,
@@ -292,20 +296,44 @@ class OmniDWAPlanner:
             omega_cand,
         )
 
-        obs_pts = self._extract_lidar_points(lidar_scan)
-        if obs_pts.shape[0] > 0:
-            reach_r = cfg.v_max * cfg.predict_time + cfg.max_clearance_cap + 0.1
-            dx_obs = obs_pts[:, 0] - robot.x
-            dy_obs = obs_pts[:, 1] - robot.y
-            obs_pts = obs_pts[(dx_obs * dx_obs + dy_obs * dy_obs) <= (reach_r * reach_r)]
-        dyn_circles = self._collect_dynamic_circles(robot, people, other_robots)
+        eval_pts = traj_pts[:, 1:, :]
+        cap = cfg.max_clearance_cap
+        min_x = float(eval_pts[..., 0].min()) - cap
+        max_x = float(eval_pts[..., 0].max()) + cap
+        min_y = float(eval_pts[..., 1].min()) - cap
+        max_y = float(eval_pts[..., 1].max()) + cap
+
+        obs_pts_all = self._extract_lidar_points(lidar_scan)
+        if obs_pts_all.shape[0] > 0:
+            obs_mask = (
+                (obs_pts_all[:, 0] >= min_x)
+                & (obs_pts_all[:, 0] <= max_x)
+                & (obs_pts_all[:, 1] >= min_y)
+                & (obs_pts_all[:, 1] <= max_y)
+            )
+            obs_pts = obs_pts_all[obs_mask]
+        else:
+            obs_pts = obs_pts_all
+
+        dyn_circles_all = self._collect_dynamic_circles(robot, people, other_robots)
+        if dyn_circles_all.shape[0] > 0:
+            dyn_r = dyn_circles_all[:, 2]
+            dyn_mask = (
+                (dyn_circles_all[:, 0] >= min_x - dyn_r)
+                & (dyn_circles_all[:, 0] <= max_x + dyn_r)
+                & (dyn_circles_all[:, 1] >= min_y - dyn_r)
+                & (dyn_circles_all[:, 1] <= max_y + dyn_r)
+            )
+            dyn_circles = dyn_circles_all[dyn_mask]
+        else:
+            dyn_circles = dyn_circles_all
 
         eff_min_clearance = (
             cfg.min_clearance
             if min_clearance is None
             else max(0.0, min(float(min_clearance), cfg.max_clearance_cap - 1e-3))
         )
-        min_dist = self._compute_trajectory_clearance(traj_pts[:, 1:, :], obs_pts, dyn_circles)
+        min_dist = self._compute_trajectory_clearance(eval_pts, obs_pts, dyn_circles)
         admissible = min_dist >= eff_min_clearance
 
         headon_detected, yielding, equal_priority = self._detect_headon(
@@ -395,7 +423,7 @@ class OmniDWAPlanner:
             )
 
         # Fallback: no admissible trajectory — escape obstacle if clearance improves, else stop.
-        stay_dist = self._compute_point_clearance(robot.x, robot.y, obs_pts, dyn_circles)
+        stay_dist = self._compute_point_clearance(robot.x, robot.y, obs_pts_all, dyn_circles_all)
         escape_idx = int(np.argmax(min_dist))
         if float(min_dist[escape_idx]) > stay_dist + 1e-4:
             best_traj = (
@@ -500,9 +528,21 @@ class OmniDWAPlanner:
         omega_des: float,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         cfg = self.config
-        vx_grid = np.linspace(vx_min, vx_max, cfg.vx_samples, dtype=np.float64)
-        vy_grid = np.linspace(vy_min, vy_max, cfg.vy_samples, dtype=np.float64)
-        omega_base = np.linspace(omega_min, omega_max, cfg.omega_samples, dtype=np.float64)
+        vx_grid = (
+            np.array([vx_min], dtype=np.float64)
+            if cfg.vx_samples == 1
+            else vx_min + (vx_max - vx_min) * self._unit_vx
+        )
+        vy_grid = (
+            np.array([vy_min], dtype=np.float64)
+            if cfg.vy_samples == 1
+            else vy_min + (vy_max - vy_min) * self._unit_vy
+        )
+        omega_base = (
+            np.array([omega_min], dtype=np.float64)
+            if cfg.omega_samples == 1
+            else omega_min + (omega_max - omega_min) * self._unit_omega
+        )
 
         if np.all(np.abs(omega_base - omega_des) > 1e-6):
             omega_grid = np.append(omega_base, omega_des)
@@ -633,18 +673,30 @@ class OmniDWAPlanner:
         num = eval_pts.shape[0]
         min_dist = np.full(num, self.config.max_clearance_cap, dtype=np.float64)
 
-        if obs_pts.shape[0] > 0:
-            diff = eval_pts[:, :, None, :] - obs_pts[None, None, :, :]
-            sq_dists = diff[..., 0] * diff[..., 0] + diff[..., 1] * diff[..., 1]
-            pt_min_dist = np.sqrt(np.min(sq_dists, axis=(1, 2)))
+        has_obs = obs_pts.shape[0] > 0
+        has_dyn = dyn_circles.shape[0] > 0
+        if not has_obs and not has_dyn:
+            return min_dist
+
+        ex = eval_pts[:, :, 0]
+        ey = eval_pts[:, :, 1]
+
+        if has_obs:
+            ox = obs_pts[:, 0]
+            oy = obs_pts[:, 1]
+            dx = ex[:, :, None] - ox[None, None, :]
+            dy = ey[:, :, None] - oy[None, None, :]
+            sq = dx * dx + dy * dy
+            pt_min_dist = np.sqrt(np.min(sq, axis=(1, 2)))
             min_dist = np.minimum(min_dist, pt_min_dist)
 
-        if dyn_circles.shape[0] > 0:
-            cdiff = eval_pts[:, :, None, :] - dyn_circles[None, None, :, :2]
-            c_dists = (
-                np.sqrt(cdiff[..., 0] * cdiff[..., 0] + cdiff[..., 1] * cdiff[..., 1])
-                - dyn_circles[None, None, :, 2]
-            )
+        if has_dyn:
+            cx = dyn_circles[:, 0]
+            cy = dyn_circles[:, 1]
+            r = dyn_circles[:, 2]
+            dx = ex[:, :, None] - cx[None, None, :]
+            dy = ey[:, :, None] - cy[None, None, :]
+            c_dists = np.sqrt(dx * dx + dy * dy) - r[None, None, :]
             min_dist = np.minimum(min_dist, np.min(c_dists, axis=(1, 2)))
 
         return min_dist

@@ -49,7 +49,7 @@ from core.models import (
 )
 from core.occupancy_grid import GlobalOccupancyGrid
 from core.omni_robot import ManualKeyInput, OmniRobot, world_to_body_velocity
-from core.people_sim import spawn_roaming_people, step_all_people
+from core.people_sim import StaticObstacleIndex, spawn_roaming_people, step_all_people
 
 WAYPOINT_ARRIVAL_RADIUS: float = 0.25
 PARKING_ARRIVAL_RADIUS: float = 0.20
@@ -160,6 +160,7 @@ class TaskScheduler:
             self.global_grid,
             rng=self.rng,
         )
+        self._static_obstacle_index: StaticObstacleIndex = StaticObstacleIndex(rmap)
         self.roaming_people: list[Person] = []
 
         self.sim_time: float = 0.0
@@ -172,6 +173,8 @@ class TaskScheduler:
         self._next_robot_num: int = 1
         self._next_order_id: int = 1
         self._orders_by_id: dict[int, DishOrder] = {}
+        self._active_orders: list[DishOrder] = []
+        self._synced_orders_len: int = 0
 
     @property
     def n_max(self) -> int:
@@ -838,6 +841,8 @@ class TaskScheduler:
             self._next_order_id += 1
             self.orders.append(order)
             self._orders_by_id[order.id] = order
+            self._active_orders.append(order)
+            self._synced_orders_len = len(self.orders)
             session_list.append(order.id)
             created.append(order)
 
@@ -895,9 +900,23 @@ class TaskScheduler:
         )
         self.roaming_people.extend(spawned)
 
+    def _sync_active_orders(self) -> list[DishOrder]:
+        """Keep _active_orders in O(N_active) while staying synced with direct list edits."""
+        if len(self.orders) != self._synced_orders_len:
+            self._active_orders = [
+                order for order in self.orders if order.status != DishStatus.DELIVERED
+            ]
+            self._synced_orders_len = len(self.orders)
+            return self._active_orders
+        if any(order.status == DishStatus.DELIVERED for order in self._active_orders):
+            self._active_orders = [
+                order for order in self._active_orders if order.status != DishStatus.DELIVERED
+            ]
+        return self._active_orders
+
     def active_orders(self) -> list[DishOrder]:
         """Return all orders that have not yet reached DELIVERED."""
-        return [order for order in self.orders if order.status != DishStatus.DELIVERED]
+        return list(self._sync_active_orders())
 
     def all_people(self) -> list[Person]:
         """Return all active customer and roaming Person agents."""
@@ -915,6 +934,8 @@ class TaskScheduler:
         """Reset orders, people, timers, and return all robots to parking slots."""
         self.orders.clear()
         self._orders_by_id.clear()
+        self._active_orders.clear()
+        self._synced_orders_len = 0
         self.ready_queue.clear()
         self.collected_orders.clear()
         self.table_order_robot.clear()
@@ -1052,13 +1073,29 @@ class TaskScheduler:
         target: Point2D,
     ) -> tuple[OmniRobot, PlanResult | None]:
         """Pick the clearest outermost idle robot with the shortest actual path to target."""
-        ordered = sorted(idle_robots, key=lambda r: r.position.distance_to(target))
+        # Prefer candidates outside parking or shallower in the bay, then closest to target.
+        ordered = sorted(
+            idle_robots,
+            key=lambda r: (
+                r.stuck_replan_count > 0,
+                r.position.distance_to(target)
+                + (
+                    0.15 * max(0.0, self._parking_depth(r.position))
+                    if self._is_in_or_near_parking_zone(r, margin=0.0)
+                    else 0.0
+                ),
+            ),
+        )
         best_robot: OmniRobot | None = None
         best_plan: PlanResult | None = None
         best_score: tuple[bool, bool, float] = (True, True, math.inf)
         best_clean_len = math.inf
+        clean_evaluated = 0
+        max_clean_evals = 4
 
         for candidate in ordered:
+            if clean_evaluated >= max_clean_evals:
+                break
             if (
                 not best_score[0]
                 and not best_score[1]
@@ -1083,6 +1120,8 @@ class TaskScheduler:
                 continue
             is_snapped = bool(res.start_snapped)
             is_stuck = candidate.stuck_replan_count > 0
+            if not is_snapped and not is_stuck:
+                clean_evaluated += 1
             depth_tiebreak = (
                 0.08 * max(0.0, self._parking_depth(candidate.position))
                 if self._is_in_or_near_parking_zone(candidate, margin=0.0)
@@ -1130,7 +1169,7 @@ class TaskScheduler:
 
         pending_tables: list[int] = []
         seen_tables: set[int] = set()
-        for order in self.orders:
+        for order in self._sync_active_orders():
             if (
                 order.status == DishStatus.PENDING_PICKUP
                 and order.table_id not in self.table_order_robot
@@ -1364,7 +1403,7 @@ class TaskScheduler:
 
         self.sim_time += dt
 
-        for order in self.orders:
+        for order in self._sync_active_orders():
             if order.advance_cooking(dt) and order.id not in self.ready_queue:
                 self.ready_queue.append(order.id)
 
@@ -1393,7 +1432,14 @@ class TaskScheduler:
                     del self.table_session_orders[tid]
 
         all_ppl = self.all_people()
-        step_all_people(all_ppl, dt, self.rmap, robots=self.robots, rng=self.rng)
+        step_all_people(
+            all_ppl,
+            dt,
+            self.rmap,
+            robots=self.robots,
+            rng=self.rng,
+            static_index=self._static_obstacle_index,
+        )
 
         self._promote_waiting_robots()
         self._dispatch_idle_robots()

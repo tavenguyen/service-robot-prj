@@ -18,6 +18,7 @@ from core.models import (
     RestaurantMap,
     _require_non_empty_str,
     _require_non_negative_finite,
+    _require_positive_finite,
 )
 from core.occupancy_grid import GlobalOccupancyGrid
 
@@ -43,6 +44,143 @@ CHAIR_SHOULDER_MARGIN: float = 0.04
 TABLE_SHOULDER_MARGIN: float = 0.02
 IGNORE_CHAIR_TOLERANCE: float = 0.05
 _SPAWN_RANDOM_ATTEMPTS: int = 2000
+
+WallTuple = tuple[float, float, float, float]
+TableTuple = tuple[int, float, float, float, float]
+ChairTuple = tuple[float, float, float]
+CellObstacles = tuple[tuple[WallTuple, ...], tuple[TableTuple, ...], tuple[ChairTuple, ...]]
+RobotSnapshot = tuple[float, float, float, float, float]
+
+
+class StaticObstacleIndex:
+    """2D uniform grid spatial index for static walls, tables, and chairs.
+
+    Each obstacle's AABB is expanded by ``pad`` before insertion into every
+    intersected grid cell so that a single clamped cell lookup via
+    :meth:`query` never misses any obstacle within ``pad`` of the query point.
+    """
+
+    __slots__ = ("width", "height", "cell_size", "_inv_cell_size", "pad", "cols", "rows", "_cells")
+
+    def __init__(
+        self,
+        rmap: RestaurantMap,
+        cell_size: float = 2.0,
+        pad: float = 0.40,
+    ) -> None:
+        _require_positive_finite(cell_size, "cell_size")
+        _require_non_negative_finite(pad, "pad")
+
+        self.width: float = float(rmap.width)
+        self.height: float = float(rmap.height)
+        self.cell_size: float = float(cell_size)
+        self._inv_cell_size: float = 1.0 / self.cell_size
+        self.pad: float = float(pad)
+        self.cols: int = max(1, math.ceil(self.width / self.cell_size))
+        self.rows: int = max(1, math.ceil(self.height / self.cell_size))
+
+        num_cells = self.cols * self.rows
+        walls_grid: list[list[WallTuple]] = [[] for _ in range(num_cells)]
+        tables_grid: list[list[TableTuple]] = [[] for _ in range(num_cells)]
+        chairs_grid: list[list[ChairTuple]] = [[] for _ in range(num_cells)]
+
+        inv_cs = self._inv_cell_size
+        cols = self.cols
+        max_col = cols - 1
+        max_row = self.rows - 1
+        eff_pad = self.pad + 1e-9
+
+        def _cell_range(min_v: float, max_v: float, max_idx: int) -> range:
+            c0 = math.floor(min_v * inv_cs)
+            c1 = math.floor(max_v * inv_cs)
+            if c0 < 0:
+                c0 = 0
+            elif c0 > max_idx:
+                c0 = max_idx
+            if c1 < 0:
+                c1 = 0
+            elif c1 > max_idx:
+                c1 = max_idx
+            return range(c0, c1 + 1)
+
+        for wall in rmap.walls:
+            x0, y0, x1, y1 = wall.bounds
+            w_tuple: WallTuple = (x0, y0, x1, y1)
+            xs = _cell_range(x0 - eff_pad, x1 + eff_pad, max_col)
+            ys = _cell_range(y0 - eff_pad, y1 + eff_pad, max_row)
+            for cy in ys:
+                row_off = cy * cols
+                for cx in xs:
+                    walls_grid[row_off + cx].append(w_tuple)
+
+        for table in rmap.tables:
+            x0, y0, x1, y1 = table.bounds
+            t_tuple: TableTuple = (table.id, x0, y0, x1, y1)
+            xs = _cell_range(x0 - eff_pad, x1 + eff_pad, max_col)
+            ys = _cell_range(y0 - eff_pad, y1 + eff_pad, max_row)
+            for cy in ys:
+                row_off = cy * cols
+                for cx in xs:
+                    tables_grid[row_off + cx].append(t_tuple)
+
+            for chair in table.chairs:
+                chx = chair.x
+                chy = chair.y
+                chr_r = chair.r
+                c_tuple: ChairTuple = (chx, chy, chr_r)
+                r_pad = chr_r + eff_pad
+                xs_c = _cell_range(chx - r_pad, chx + r_pad, max_col)
+                ys_c = _cell_range(chy - r_pad, chy + r_pad, max_row)
+                for cy in ys_c:
+                    row_off = cy * cols
+                    for cx in xs_c:
+                        chairs_grid[row_off + cx].append(c_tuple)
+
+        self._cells: tuple[CellObstacles, ...] = tuple(
+            (tuple(walls_grid[i]), tuple(tables_grid[i]), tuple(chairs_grid[i]))
+            for i in range(num_cells)
+        )
+
+    def query(self, x: float, y: float) -> CellObstacles:
+        """Return ``(walls, tables, chairs)`` for the clamped grid cell containing ``(x, y)``."""
+        cx = int(x * self._inv_cell_size)
+        if cx < 0:
+            cx = 0
+        elif cx >= self.cols:
+            cx = self.cols - 1
+
+        cy = int(y * self._inv_cell_size)
+        if cy < 0:
+            cy = 0
+        elif cy >= self.rows:
+            cy = self.rows - 1
+
+        return self._cells[cy * self.cols + cx]
+
+
+def _extract_robot_snapshots(robots: Sequence[Any]) -> list[RobotSnapshot]:
+    """Extract (x, y, radius, vx_world, vy_world) for every robot once per tick."""
+    snapshots: list[RobotSnapshot] = []
+    for robot in robots:
+        rx = float(robot.x)
+        ry = float(robot.y)
+        radius = getattr(robot, "radius", None)
+        if radius is None:
+            radius = getattr(robot, "r", ROBOT_RADIUS)
+        r_radius = float(radius)
+        vx = float(getattr(robot, "vx", 0.0))
+        vy = float(getattr(robot, "vy", 0.0))
+        if abs(vx) <= 1e-9 and abs(vy) <= 1e-9:
+            vx_w = 0.0
+            vy_w = 0.0
+        else:
+            theta = float(getattr(robot, "theta", 0.0))
+            cos_t = math.cos(theta)
+            sin_t = math.sin(theta)
+            vx_w = vx * cos_t - vy * sin_t
+            vy_w = vx * sin_t + vy * cos_t
+        snapshots.append((rx, ry, r_radius, vx_w, vy_w))
+    return snapshots
 
 
 def _robot_pose_and_radius(robot: Any) -> tuple[float, float, float]:
@@ -73,9 +211,17 @@ def _min_robot_clearance(
     radius: float,
     robots: Sequence[Any],
     clearance: float,
+    *,
+    _robot_snapshots: Sequence[RobotSnapshot] | None = None,
 ) -> float:
     """Return signed minimum clearance from circle (x, y, radius) to all robots."""
     min_clear = math.inf
+    if _robot_snapshots is not None:
+        for rx, ry, r_radius, _vx, _vy in _robot_snapshots:
+            clear = math.hypot(x - rx, y - ry) - (radius + r_radius + clearance)
+            if clear < min_clear:
+                min_clear = clear
+        return min_clear
     for robot in robots:
         rx, ry, r_radius = _robot_pose_and_radius(robot)
         clear = math.hypot(x - rx, y - ry) - (radius + r_radius + clearance)
@@ -116,31 +262,68 @@ def _min_static_clearance(
     chair_margin: float = 0.0,
     table_margin: float = 0.0,
     ignore_all_chairs: bool = False,
+    static_index: StaticObstacleIndex | None = None,
 ) -> float:
     """Return signed minimum clearance from circle (x, y, radius) to map bounds and static obstacles."""
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)) or radius < 0.0:
         return -math.inf
 
     min_clear = min(x, rmap.width - x, y, rmap.height - y) - radius
+    eff_table_r = max(0.0, radius - table_margin)
+    ignore_tol_sq = IGNORE_CHAIR_TOLERANCE * IGNORE_CHAIR_TOLERANCE
+    has_ignore = ignore_chair_pos is not None
+    icx = ignore_chair_pos[0] if ignore_chair_pos is not None else 0.0
+    icy = ignore_chair_pos[1] if ignore_chair_pos is not None else 0.0
+    max_query_r = max(radius, radius - table_margin, radius - chair_margin)
+
+    if static_index is not None and max_query_r <= static_index.pad:
+        walls, tables, chairs = static_index.query(x, y)
+        for x0, y0, x1, y1 in walls:
+            dx = x0 - x if x < x0 else (x - x1 if x > x1 else 0.0)
+            dy = y0 - y if y < y0 else (y - y1 if y > y1 else 0.0)
+            clear = math.hypot(dx, dy) - radius
+            if clear < min_clear:
+                min_clear = clear
+
+        for _tid, x0, y0, x1, y1 in tables:
+            dx = x0 - x if x < x0 else (x - x1 if x > x1 else 0.0)
+            dy = y0 - y if y < y0 else (y - y1 if y > y1 else 0.0)
+            clear = math.hypot(dx, dy) - eff_table_r
+            if clear < min_clear:
+                min_clear = clear
+
+        if not ignore_all_chairs:
+            for cx, cy, cr in chairs:
+                if has_ignore:
+                    idx = cx - icx
+                    idy = cy - icy
+                    if idx * idx + idy * idy <= ignore_tol_sq:
+                        continue
+                eff_chair_r = cr - chair_margin
+                if eff_chair_r < 0.0:
+                    eff_chair_r = 0.0
+                clear = math.hypot(x - cx, y - cy) - (eff_chair_r + radius)
+                if clear < min_clear:
+                    min_clear = clear
+
+        return min_clear
 
     for wall in rmap.walls:
         clear = _aabb_distance(x, y, wall.bounds) - radius
         if clear < min_clear:
             min_clear = clear
 
-    eff_table_r = max(0.0, radius - table_margin)
     for table in rmap.tables:
         clear = _aabb_distance(x, y, table.bounds) - eff_table_r
         if clear < min_clear:
             min_clear = clear
         if not ignore_all_chairs:
             for chair in table.chairs:
-                if (
-                    ignore_chair_pos is not None
-                    and math.hypot(chair.x - ignore_chair_pos[0], chair.y - ignore_chair_pos[1])
-                    <= IGNORE_CHAIR_TOLERANCE
-                ):
-                    continue
+                if has_ignore:
+                    idx = chair.x - icx
+                    idy = chair.y - icy
+                    if idx * idx + idy * idy <= ignore_tol_sq:
+                        continue
                 eff_chair_r = max(0.0, chair.r - chair_margin)
                 clear = math.hypot(x - chair.x, y - chair.y) - (eff_chair_r + radius)
                 if clear < min_clear:
@@ -159,6 +342,7 @@ def _collides_static(
     chair_margin: float = 0.0,
     table_margin: float = 0.0,
     ignore_all_chairs: bool = False,
+    static_index: StaticObstacleIndex | None = None,
 ) -> bool:
     """Return True if circle (x, y, radius) collides with map bounds, walls, tables, or chairs."""
     if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(radius)) or radius < 0.0:
@@ -166,24 +350,74 @@ def _collides_static(
     if x < radius or x > rmap.width - radius or y < radius or y > rmap.height - radius:
         return True
 
+    r_sq = radius * radius
+    eff_table_r = max(0.0, radius - table_margin)
+    eff_table_r_sq = eff_table_r * eff_table_r
+    ignore_tol_sq = IGNORE_CHAIR_TOLERANCE * IGNORE_CHAIR_TOLERANCE
+    has_ignore = ignore_chair_pos is not None
+    icx = ignore_chair_pos[0] if ignore_chair_pos is not None else 0.0
+    icy = ignore_chair_pos[1] if ignore_chair_pos is not None else 0.0
+    max_query_r = max(radius, radius - table_margin, radius - chair_margin)
+
+    if static_index is not None and max_query_r <= static_index.pad:
+        walls, tables, chairs = static_index.query(x, y)
+        for x0, y0, x1, y1 in walls:
+            dx = x0 - x if x < x0 else (x - x1 if x > x1 else 0.0)
+            dy = y0 - y if y < y0 else (y - y1 if y > y1 else 0.0)
+            if dx * dx + dy * dy < r_sq:
+                return True
+
+        for _tid, x0, y0, x1, y1 in tables:
+            dx = x0 - x if x < x0 else (x - x1 if x > x1 else 0.0)
+            dy = y0 - y if y < y0 else (y - y1 if y > y1 else 0.0)
+            if dx * dx + dy * dy < eff_table_r_sq:
+                return True
+
+        if not ignore_all_chairs:
+            for cx, cy, cr in chairs:
+                if has_ignore:
+                    idx = cx - icx
+                    idy = cy - icy
+                    if idx * idx + idy * idy <= ignore_tol_sq:
+                        continue
+                eff_chair_r = cr - chair_margin
+                if eff_chair_r < 0.0:
+                    eff_chair_r = 0.0
+                thresh = eff_chair_r + radius
+                cdx = x - cx
+                cdy = y - cy
+                if cdx * cdx + cdy * cdy < thresh * thresh:
+                    return True
+
+        return False
+
     for wall in rmap.walls:
-        if _circle_intersects_aabb(x, y, radius, wall.bounds):
+        x0, y0, x1, y1 = wall.bounds
+        dx = x0 - x if x < x0 else (x - x1 if x > x1 else 0.0)
+        dy = y0 - y if y < y0 else (y - y1 if y > y1 else 0.0)
+        if dx * dx + dy * dy < r_sq:
             return True
 
-    eff_table_r = max(0.0, radius - table_margin)
     for table in rmap.tables:
-        if _circle_intersects_aabb(x, y, eff_table_r, table.bounds):
+        x0, y0, x1, y1 = table.bounds
+        dx = x0 - x if x < x0 else (x - x1 if x > x1 else 0.0)
+        dy = y0 - y if y < y0 else (y - y1 if y > y1 else 0.0)
+        if dx * dx + dy * dy < eff_table_r_sq:
             return True
         if not ignore_all_chairs:
             for chair in table.chairs:
-                if (
-                    ignore_chair_pos is not None
-                    and math.hypot(chair.x - ignore_chair_pos[0], chair.y - ignore_chair_pos[1])
-                    <= IGNORE_CHAIR_TOLERANCE
-                ):
-                    continue
-                eff_chair_r = max(0.0, chair.r - chair_margin)
-                if math.hypot(x - chair.x, y - chair.y) < eff_chair_r + radius:
+                if has_ignore:
+                    idx = chair.x - icx
+                    idy = chair.y - icy
+                    if idx * idx + idy * idy <= ignore_tol_sq:
+                        continue
+                eff_chair_r = chair.r - chair_margin
+                if eff_chair_r < 0.0:
+                    eff_chair_r = 0.0
+                thresh = eff_chair_r + radius
+                cdx = x - chair.x
+                cdy = y - chair.y
+                if cdx * cdx + cdy * cdy < thresh * thresh:
                     return True
 
     return False
@@ -205,11 +439,15 @@ def _is_roaming_position_clear(
     rmap: RestaurantMap,
     other_people: Sequence[Person],
     robots: Sequence[Any],
+    *,
+    static_index: StaticObstacleIndex | None = None,
+    _robot_snapshots: Sequence[RobotSnapshot] | None = None,
 ) -> bool:
     """Return True if a roaming person at (x, y) is clear of static obstacles, people, and robots."""
-    if _collides_static(x, y, person.radius, rmap):
+    if _collides_static(x, y, person.radius, rmap, static_index=static_index):
         return False
 
+    p_r = person.radius
     for other in other_people:
         if (
             other is person
@@ -217,13 +455,27 @@ def _is_roaming_position_clear(
             or other.state in (PersonState.SEATED_WAITING, PersonState.EATING)
         ):
             continue
-        if math.hypot(x - other.x, y - other.y) < person.radius + other.radius:
+        dx = x - other.x
+        dy = y - other.y
+        sep = p_r + other.radius
+        if dx * dx + dy * dy < sep * sep:
             return False
 
-    for robot in robots:
-        rx, ry, r_radius = _robot_pose_and_radius(robot)
-        if math.hypot(x - rx, y - ry) < person.radius + r_radius + ROAMING_ROBOT_CLEARANCE:
-            return False
+    if _robot_snapshots is not None:
+        for rx, ry, r_radius, _vx, _vy in _robot_snapshots:
+            dx = x - rx
+            dy = y - ry
+            sep = p_r + r_radius + ROAMING_ROBOT_CLEARANCE
+            if dx * dx + dy * dy < sep * sep:
+                return False
+    else:
+        for robot in robots:
+            rx, ry, r_radius = _robot_pose_and_radius(robot)
+            dx = x - rx
+            dy = y - ry
+            sep = p_r + r_radius + ROAMING_ROBOT_CLEARANCE
+            if dx * dx + dy * dy < sep * sep:
+                return False
 
     return True
 
@@ -261,9 +513,10 @@ def spawn_roaming_people(
     active_existing = [p for p in existing_people if p.is_active]
     used_ids = {p.id for p in existing_people}
     spawned: list[Person] = []
+    static_index = StaticObstacleIndex(rmap)
 
     def _is_valid_spawn(cx: float, cy: float) -> bool:
-        if _collides_static(cx, cy, spawn_static_r, rmap):
+        if _collides_static(cx, cy, spawn_static_r, rmap, static_index=static_index):
             return False
         if global_grid is not None and not global_grid.is_world_point_free(cx, cy):
             return False
@@ -349,6 +602,8 @@ def step_roaming_person(
     robots: Sequence[Any] = (),
     rng: np.random.Generator | None = None,
     turn_prob_per_sec: float = 0.25,
+    static_index: StaticObstacleIndex | None = None,
+    _robot_snapshots: Sequence[RobotSnapshot] | None = None,
 ) -> None:
     """Advance a roaming Person by dt seconds using collision-checked random walk."""
     _require_non_negative_finite(dt, "dt")
@@ -357,6 +612,13 @@ def step_roaming_person(
         return
 
     generator = rng if rng is not None else np.random.default_rng()
+    robot_snapshots: Sequence[RobotSnapshot] = (
+        _robot_snapshots
+        if _robot_snapshots is not None
+        else (_extract_robot_snapshots(robots) if robots else ())
+    )
+    has_robots = bool(robot_snapshots)
+
     speed = min(max(float(person.speed), ROAMING_SPEED_MIN), ROAMING_SPEED_MAX)
     person.speed = speed
 
@@ -370,7 +632,7 @@ def step_roaming_person(
         heading += float(generator.uniform(-ROAMING_TURN_PERTURBATION, ROAMING_TURN_PERTURBATION))
 
     # Steer smoothly around nearby robots before hitting the hard clearance boundary.
-    if robots:
+    if has_robots:
         des_ux = math.cos(heading)
         des_uy = math.sin(heading)
         rep_vx, rep_vy = _compute_social_force(
@@ -380,6 +642,7 @@ def step_roaming_person(
             speed,
             other_people=(),
             robots=robots,
+            _robot_snapshots=robot_snapshots,
         )
         steer_vx = speed * des_ux + rep_vx
         steer_vy = speed * des_uy + rep_vy
@@ -397,14 +660,23 @@ def step_roaming_person(
 
     nx = person.x + person.vx * dt
     ny = person.y + person.vy * dt
-    if _is_roaming_position_clear(nx, ny, person, rmap, other_people, robots):
+    if _is_roaming_position_clear(
+        nx,
+        ny,
+        person,
+        rmap,
+        other_people,
+        robots,
+        static_index=static_index,
+        _robot_snapshots=robot_snapshots,
+    ):
         person.x = nx
         person.y = ny
         return
 
     opposite = math.atan2(-person.vy, -person.vx)
     random_angles = generator.uniform(0.0, 2.0 * math.pi, size=ROAMING_MAX_BOUNCE_SAMPLES)
-    if robots:
+    if has_robots:
         # Prefer clear angles closest to the current heading for smooth detours around robots.
         candidate_angles = sorted(
             (float(a) for a in random_angles),
@@ -419,7 +691,16 @@ def step_roaming_person(
         cand_vy = speed * math.sin(cand_angle)
         cx = person.x + cand_vx * dt
         cy = person.y + cand_vy * dt
-        if _is_roaming_position_clear(cx, cy, person, rmap, other_people, robots):
+        if _is_roaming_position_clear(
+            cx,
+            cy,
+            person,
+            rmap,
+            other_people,
+            robots,
+            static_index=static_index,
+            _robot_snapshots=robot_snapshots,
+        ):
             person.vx = cand_vx
             person.vy = cand_vy
             person.x = cx
@@ -437,11 +718,19 @@ def _compute_social_force(
     step_speed: float,
     other_people: Sequence[Person],
     robots: Sequence[Any],
+    *,
+    _robot_snapshots: Sequence[RobotSnapshot] | None = None,
 ) -> tuple[float, float]:
     """Compute capped repulsive + tangential social force from nearby people and robots."""
     rep_vx = 0.0
     rep_vy = 0.0
     has_nearby_robot = False
+    px = person.x
+    py = person.y
+    p_radius = person.radius
+    p_vx = person.vx
+    p_vy = person.vy
+    p_group_id = person.group_id
 
     def _accumulate(
         ox: float,
@@ -453,12 +742,13 @@ def _compute_social_force(
         tan_weight: float,
     ) -> bool:
         nonlocal rep_vx, rep_vy
-        rx = person.x - ox
-        ry = person.y - oy
-        dist = math.hypot(rx, ry)
-        if dist >= force_range:
+        rx = px - ox
+        ry = py - oy
+        dist_sq = rx * rx + ry * ry
+        if dist_sq >= force_range * force_range:
             return False
 
+        dist = math.sqrt(dist_sq)
         if dist > 1e-6:
             ux = rx / dist
             uy = ry / dist
@@ -466,7 +756,7 @@ def _compute_social_force(
             ux = goal_uy
             uy = -goal_ux
 
-        min_sep = person.radius + obs_radius
+        min_sep = p_radius + obs_radius
         max_gap = max(force_range - min_sep, 0.05)
         gap = max(dist - min_sep, 0.02)
         inv_term = max(0.0, (1.0 / gap) - (1.0 / max_gap))
@@ -479,7 +769,7 @@ def _compute_social_force(
         if ahead > 0.0:
             cross = goal_ux * (-uy) - goal_uy * (-ux)
             if abs(cross) <= TANGENTIAL_HYSTERESIS_BAND:
-                cur_cross = goal_ux * person.vy - goal_uy * person.vx
+                cur_cross = goal_ux * p_vy - goal_uy * p_vx
                 if cur_cross > 0.05:
                     tx, ty = -goal_uy, goal_ux
                 else:
@@ -501,7 +791,7 @@ def _compute_social_force(
             or other.state in (PersonState.SEATED_WAITING, PersonState.EATING)
         ):
             continue
-        same_group = person.group_id is not None and other.group_id == person.group_id
+        same_group = p_group_id is not None and other.group_id == p_group_id
         _accumulate(
             other.x,
             other.y,
@@ -511,14 +801,17 @@ def _compute_social_force(
             tan_weight=0.35 if same_group else SOCIAL_FORCE_TANGENTIAL_WEIGHT,
         )
 
-    for robot in robots:
-        rx, ry, r_radius = _robot_pose_and_radius(robot)
-        rvx, rvy = _robot_world_velocity(robot)
+    robot_snapshots: Sequence[RobotSnapshot] = (
+        _robot_snapshots
+        if _robot_snapshots is not None
+        else (_extract_robot_snapshots(robots) if robots else ())
+    )
+    for rx, ry, r_radius, rvx, rvy in robot_snapshots:
         pred_x = rx + rvx * ROBOT_LOOKAHEAD_SEC
         pred_y = ry + rvy * ROBOT_LOOKAHEAD_SEC
-        d_cur = math.hypot(person.x - rx, person.y - ry)
-        d_pred = math.hypot(person.x - pred_x, person.y - pred_y)
-        tx_r, ty_r = (pred_x, pred_y) if d_pred < d_cur else (rx, ry)
+        d_cur_sq = (px - rx) * (px - rx) + (py - ry) * (py - ry)
+        d_pred_sq = (px - pred_x) * (px - pred_x) + (py - pred_y) * (py - pred_y)
+        tx_r, ty_r = (pred_x, pred_y) if d_pred_sq < d_cur_sq else (rx, ry)
         if _accumulate(
             tx_r,
             ty_r,
@@ -549,6 +842,8 @@ def step_customer_person(
     robots: Sequence[Any] = (),
     arrival_tolerance: float = 0.15,
     ignore_chair_pos: tuple[float, float] | None = None,
+    static_index: StaticObstacleIndex | None = None,
+    _robot_snapshots: Sequence[RobotSnapshot] | None = None,
 ) -> bool:
     """Advance an ENTERING/EXITING customer along person.path with light social force.
 
@@ -572,6 +867,13 @@ def step_customer_person(
     if dt == 0.0:
         return False
 
+    robot_snapshots: Sequence[RobotSnapshot] = (
+        _robot_snapshots
+        if _robot_snapshots is not None
+        else (_extract_robot_snapshots(robots) if robots else ())
+    )
+    has_robots = bool(robot_snapshots)
+
     # Prune waypoints that were passed laterally or are blocked by a robot while detouring.
     while len(person.path) > 1 and not (
         person.state == PersonState.ENTERING
@@ -581,8 +883,15 @@ def step_customer_person(
         p0 = person.path[0]
         p1 = person.path[1]
         d_p0 = math.hypot(p0.x - person.x, p0.y - person.y)
-        p0_blocked_by_robot = bool(robots) and d_p0 <= 1.4 and (
-            _min_robot_clearance(p0.x, p0.y, person.radius, robots, CUSTOMER_ROBOT_CLEARANCE)
+        p0_blocked_by_robot = has_robots and d_p0 <= 1.4 and (
+            _min_robot_clearance(
+                p0.x,
+                p0.y,
+                person.radius,
+                robots,
+                CUSTOMER_ROBOT_CLEARANCE,
+                _robot_snapshots=robot_snapshots,
+            )
             < 0.10
         )
         if p0_blocked_by_robot:
@@ -641,6 +950,7 @@ def step_customer_person(
             step_speed,
             other_people,
             robots,
+            _robot_snapshots=robot_snapshots,
         )
 
     vx = des_vx + rep_vx
@@ -651,19 +961,19 @@ def step_customer_person(
         vx *= scale
         vy *= scale
 
-    enforce_robot_clearance = bool(robots) and not (
+    enforce_robot_clearance = has_robots and not (
         is_final_chair_approach and dist_to_final <= 0.6
     )
 
     if enforce_robot_clearance:
         # Project out inward velocity when skimming a robot's clearance shell for smooth gliding.
-        for robot in robots:
-            rx, ry, r_radius = _robot_pose_and_radius(robot)
+        for rx, ry, r_radius, _rvx, _rvy in robot_snapshots:
             dx_r = person.x - rx
             dy_r = person.y - ry
-            dist_r = math.hypot(dx_r, dy_r)
-            shell_r = person.radius + r_radius + CUSTOMER_ROBOT_CLEARANCE
-            if 1e-6 < dist_r <= shell_r + 0.12:
+            shell_lim = person.radius + r_radius + CUSTOMER_ROBOT_CLEARANCE + 0.12
+            dist_r_sq = dx_r * dx_r + dy_r * dy_r
+            if 1e-12 < dist_r_sq <= shell_lim * shell_lim:
+                dist_r = math.sqrt(dist_r_sq)
                 nx_r = dx_r / dist_r
                 ny_r = dy_r / dist_r
                 vn = vx * nx_r + vy * ny_r
@@ -690,33 +1000,69 @@ def step_customer_person(
             vx = vx / sm_norm * target_spd
             vy = vy / sm_norm * target_spd
 
-    def _is_step_allowed(cx: float, cy: float) -> bool:
+    eff_table_margin = (
+        CHAIR_SHOULDER_MARGIN if is_initial_chair_departure else TABLE_SHOULDER_MARGIN
+    )
+    cached_cur_r_clear: float | None = None
+    cached_cur_static_clear: float | None = None
+
+    def _is_step_allowed(
+        cx: float,
+        cy: float,
+        *,
+        static_index: StaticObstacleIndex | None = None,
+        _robot_snapshots: Sequence[RobotSnapshot] | None = None,
+    ) -> bool:
+        nonlocal cached_cur_r_clear, cached_cur_static_clear
         if enforce_robot_clearance:
             next_r_clear = _min_robot_clearance(
-                cx, cy, person.radius, robots, CUSTOMER_ROBOT_CLEARANCE
+                cx,
+                cy,
+                person.radius,
+                robots,
+                CUSTOMER_ROBOT_CLEARANCE,
+                _robot_snapshots=_robot_snapshots,
             )
             if next_r_clear < 0.0:
-                cur_r_clear = _min_robot_clearance(
-                    person.x, person.y, person.radius, robots, CUSTOMER_ROBOT_CLEARANCE
-                )
-                if not (cur_r_clear < 0.0 and next_r_clear > cur_r_clear + 1e-9):
+                if cached_cur_r_clear is None:
+                    cached_cur_r_clear = _min_robot_clearance(
+                        person.x,
+                        person.y,
+                        person.radius,
+                        robots,
+                        CUSTOMER_ROBOT_CLEARANCE,
+                        _robot_snapshots=_robot_snapshots,
+                    )
+                if not (cached_cur_r_clear < 0.0 and next_r_clear > cached_cur_r_clear + 1e-9):
                     return False
 
         if bypass_chair_table_collision:
             # On final seating approach or initial chair departure, only enforce map bounds and walls
             # so the customer (R=0.25m) can step past a chair placed 0.20m from the table/next chair.
             if (
-                cx < person.radius
+                not (math.isfinite(cx) and math.isfinite(cy))
+                or cx < person.radius
                 or cx > rmap.width - person.radius
                 or cy < person.radius
                 or cy > rmap.height - person.radius
             ):
                 return False
-            return not any(
-                _circle_intersects_aabb(cx, cy, person.radius, wall.bounds)
-                for wall in rmap.walls
-            )
-        eff_table_margin = CHAIR_SHOULDER_MARGIN if is_initial_chair_departure else TABLE_SHOULDER_MARGIN
+            r_sq = person.radius * person.radius
+            if static_index is not None and person.radius <= static_index.pad:
+                for x0, y0, x1, y1 in static_index.query(cx, cy)[0]:
+                    dx = x0 - cx if cx < x0 else (cx - x1 if cx > x1 else 0.0)
+                    dy = y0 - cy if cy < y0 else (cy - y1 if cy > y1 else 0.0)
+                    if dx * dx + dy * dy < r_sq:
+                        return False
+                return True
+            for wall in rmap.walls:
+                x0, y0, x1, y1 = wall.bounds
+                dx = x0 - cx if cx < x0 else (cx - x1 if cx > x1 else 0.0)
+                dy = y0 - cy if cy < y0 else (cy - y1 if cy > y1 else 0.0)
+                if dx * dx + dy * dy < r_sq:
+                    return False
+            return True
+
         if not _collides_static(
             cx,
             cy,
@@ -726,19 +1072,22 @@ def step_customer_person(
             chair_margin=CHAIR_SHOULDER_MARGIN,
             table_margin=eff_table_margin,
             ignore_all_chairs=is_initial_chair_departure,
+            static_index=static_index,
         ):
             return True
-        cur_clear = _min_static_clearance(
-            person.x,
-            person.y,
-            person.radius,
-            rmap,
-            ignore_chair_pos=ignore_chair_pos,
-            chair_margin=CHAIR_SHOULDER_MARGIN,
-            table_margin=eff_table_margin,
-            ignore_all_chairs=is_initial_chair_departure,
-        )
-        if cur_clear < 0.0:
+        if cached_cur_static_clear is None:
+            cached_cur_static_clear = _min_static_clearance(
+                person.x,
+                person.y,
+                person.radius,
+                rmap,
+                ignore_chair_pos=ignore_chair_pos,
+                chair_margin=CHAIR_SHOULDER_MARGIN,
+                table_margin=eff_table_margin,
+                ignore_all_chairs=is_initial_chair_departure,
+                static_index=static_index,
+            )
+        if cached_cur_static_clear < 0.0:
             next_clear = _min_static_clearance(
                 cx,
                 cy,
@@ -748,13 +1097,14 @@ def step_customer_person(
                 chair_margin=CHAIR_SHOULDER_MARGIN,
                 table_margin=eff_table_margin,
                 ignore_all_chairs=is_initial_chair_departure,
+                static_index=static_index,
             )
-            return next_clear > cur_clear + 1e-9
+            return next_clear > cached_cur_static_clear + 1e-9
         return False
 
     nx = person.x + vx * dt
     ny = person.y + vy * dt
-    if _is_step_allowed(nx, ny):
+    if _is_step_allowed(nx, ny, static_index=static_index, _robot_snapshots=robot_snapshots):
         person.x = nx
         person.y = ny
         person.vx = vx
@@ -762,7 +1112,7 @@ def step_customer_person(
     else:
         px = person.x + des_vx * dt
         py = person.y + des_vy * dt
-        if _is_step_allowed(px, py):
+        if _is_step_allowed(px, py, static_index=static_index, _robot_snapshots=robot_snapshots):
             person.x = px
             person.y = py
             person.vx = des_vx
@@ -784,7 +1134,9 @@ def step_customer_person(
                     svy = step_speed * math.sin(ang)
                     sx = person.x + svx * dt
                     sy = person.y + svy * dt
-                    if _is_step_allowed(sx, sy):
+                    if _is_step_allowed(
+                        sx, sy, static_index=static_index, _robot_snapshots=robot_snapshots
+                    ):
                         person.x = sx
                         person.y = sy
                         person.vx = svx
@@ -819,24 +1171,38 @@ def step_all_people(
     *,
     robots: Sequence[Any] = (),
     rng: np.random.Generator | None = None,
+    static_index: StaticObstacleIndex | None = None,
+    _robot_snapshots: Sequence[RobotSnapshot] | None = None,
 ) -> None:
     """Advance all roaming people and ENTERING/EXITING customers by dt seconds."""
     _require_non_negative_finite(dt, "dt")
-    if dt == 0.0:
+    if dt == 0.0 or not people:
         return
 
     generator = rng if rng is not None else np.random.default_rng()
+    active_neighbors = [p for p in people if p.is_dynamic_obstacle]
+    if not active_neighbors:
+        return
+
+    robot_snapshots: Sequence[RobotSnapshot] = (
+        _robot_snapshots
+        if _robot_snapshots is not None
+        else (_extract_robot_snapshots(robots) if robots else ())
+    )
+    obs_index = static_index if static_index is not None else StaticObstacleIndex(rmap)
     tables_by_id = {table.id: table for table in rmap.tables}
 
-    for person in people:
+    for person in active_neighbors:
         if person.is_roaming:
             step_roaming_person(
                 person,
                 dt,
                 rmap,
-                other_people=people,
+                other_people=active_neighbors,
                 robots=robots,
                 rng=generator,
+                static_index=obs_index,
+                _robot_snapshots=robot_snapshots,
             )
         elif person.state in (PersonState.ENTERING, PersonState.EXITING):
             ignore_chair_pos: tuple[float, float] | None = None
@@ -849,7 +1215,9 @@ def step_all_people(
                 person,
                 dt,
                 rmap,
-                other_people=people,
+                other_people=active_neighbors,
                 robots=robots,
                 ignore_chair_pos=ignore_chair_pos,
+                static_index=obs_index,
+                _robot_snapshots=robot_snapshots,
             )
