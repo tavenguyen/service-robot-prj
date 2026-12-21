@@ -312,6 +312,112 @@
       "updated_at": "2026-12-21T09:56:00Z",
       "git_commit": "21289e5",
       "profile_version": 1
+    },
+    "df304afa0b92dd0a:rush_hour": {
+      "map_hash": "df304afa0b92dd0a",
+      "map_name": "vie_restaurant.json",
+      "n_max": 20,
+      "scenario": "rush_hour",
+      "planner": "A*",
+      "seeds": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "duration_s": 60.0,
+      "drain_s": 100.0,
+      "recommended_robots": 8,
+      "candidates": [
+        {
+          "n_robots": 4,
+          "seeds": 5,
+          "completion_rate": 0.381,
+          "avg_delivered": 17.6,
+          "avg_orders_created": 46.2,
+          "avg_uncompleted": 28.6,
+          "avg_wait_s": 93.66,
+          "avg_stuck": 7.6,
+          "avg_dist_per_order": 19.87,
+          "total_collisions": 0,
+          "avg_step_ms": 16.6,
+          "score": -8.26
+        },
+        {
+          "n_robots": 6,
+          "seeds": 5,
+          "completion_rate": 0.5455,
+          "avg_delivered": 25.2,
+          "avg_orders_created": 46.2,
+          "avg_uncompleted": 21.0,
+          "avg_wait_s": 87.1,
+          "avg_stuck": 9.0,
+          "avg_dist_per_order": 20.01,
+          "total_collisions": 0,
+          "avg_step_ms": 23.32,
+          "score": 8.06
+        },
+        {
+          "n_robots": 8,
+          "seeds": 5,
+          "completion_rate": 0.6147,
+          "avg_delivered": 28.4,
+          "avg_orders_created": 46.2,
+          "avg_uncompleted": 17.8,
+          "avg_wait_s": 81.04,
+          "avg_stuck": 16.6,
+          "avg_dist_per_order": 22.13,
+          "total_collisions": 0,
+          "avg_step_ms": 28.07,
+          "score": 8.08
+        },
+        {
+          "n_robots": 13,
+          "seeds": 5,
+          "completion_rate": 0.7056,
+          "avg_delivered": 32.6,
+          "avg_orders_created": 46.2,
+          "avg_uncompleted": 13.6,
+          "avg_wait_s": 83.91,
+          "avg_stuck": 29.4,
+          "avg_dist_per_order": 28.01,
+          "total_collisions": 0,
+          "avg_step_ms": 39.26,
+          "score": -0.31
+        },
+        {
+          "n_robots": 17,
+          "seeds": 5,
+          "completion_rate": 0.7403,
+          "avg_delivered": 34.2,
+          "avg_orders_created": 46.2,
+          "avg_uncompleted": 12.0,
+          "avg_wait_s": 83.18,
+          "avg_stuck": 32.4,
+          "avg_dist_per_order": 27.72,
+          "total_collisions": 0,
+          "avg_step_ms": 40.79,
+          "score": -1.53
+        },
+        {
+          "n_robots": 20,
+          "seeds": 5,
+          "completion_rate": 0.7446,
+          "avg_delivered": 34.4,
+          "avg_orders_created": 46.2,
+          "avg_uncompleted": 11.8,
+          "avg_wait_s": 79.75,
+          "avg_stuck": 34.2,
+          "avg_dist_per_order": 26.41,
+          "total_collisions": 0,
+          "avg_step_ms": 31.97,
+          "score": -2.94
+        }
+      ],
+      "updated_at": "2026-12-21T10:01:53Z",
+      "git_commit": "e0bdaa5",
+      "profile_version": 1
     }
   }
 }
