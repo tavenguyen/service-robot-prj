@@ -17,7 +17,6 @@ from core.map_io import compute_parking_slots
 from core.menu_io import load_menu
 from core.models import (
     DWA_CLEARANCE_MIN,
-    MAX_SERVICE_DISTANCE,
     PARKING_SLOT_SPACING,
     ROBOT_TRAY_CAPACITY,
     SAFETY_BRAKE_DISTANCE,
@@ -471,8 +470,14 @@ class TaskScheduler:
             if robot.target_table_id is not None:
                 table = self._tables_by_id.get(robot.target_table_id)
                 if table is not None:
+                    near_wp = (
+                        robot.position.distance_to(table.service_waypoint)
+                        <= WAYPOINT_BLOCKED_RADIUS
+                    )
                     return self._plan_robot_to(
-                        robot, table.service_waypoint, include_people=include_people
+                        robot,
+                        table.service_waypoint,
+                        include_people=(include_people and not near_wp),
                     )
             return None
 
@@ -984,8 +989,11 @@ class TaskScheduler:
             robot.waypoint_blocked_timer = 0.0
             return True
 
-        dist_table = math.hypot(robot.x - table.x, robot.y - table.y)
-        if dist_wp <= WAYPOINT_BLOCKED_RADIUS and dist_table <= MAX_SERVICE_DISTANCE + 0.15:
+        x0, y0, x1, y1 = table.bounds
+        cx = min(max(robot.x, x0), x1)
+        cy = min(max(robot.y, y0), y1)
+        dist_table_edge = math.hypot(robot.x - cx, robot.y - cy)
+        if dist_wp <= WAYPOINT_BLOCKED_RADIUS and dist_table_edge <= 0.75:
             robot.waypoint_blocked_timer += dt
             if robot.waypoint_blocked_timer >= WAYPOINT_BLOCKED_TIMEOUT:
                 robot.waypoint_blocked_timer = 0.0

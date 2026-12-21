@@ -719,3 +719,32 @@ def test_robot_replan_uses_lidar_hits_not_oracle_people() -> None:
 
     grid = sched._planning_grid_for(r, include_people=True)
     assert grid.is_world_point_free(6.6, 4.0)
+
+
+def test_wide_table_t19_delivers_when_service_waypoint_blocked_by_people() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(210))
+
+    r = sched.add_robot()
+    assert r is not None
+    t19 = next(t for t in rmap.tables if t.id == 19)
+    order = sched.place_order(19, [_fast_dish("bun_bo", 0.1)], spawn_customer_if_empty=False)[0]
+    order.status = DishStatus.IN_TRANSIT
+    order.assigned_robot_id = r.id
+    r.tray.append(order)
+    r.state = RobotState.DELIVERING_FOOD
+    r.target_table_id = 19
+    r.x, r.y = 13.7, 4.3
+    r.global_path = [Point2D(13.7, 4.3), t19.service_waypoint]
+
+    # Place 3 exiting people blocking T19's service_waypoint (13.6, 4.7).
+    for idx, py in enumerate((4.7, 4.85, 5.0)):
+        sched.roaming_people.append(
+            Person(id=f"BLK_T19_{idx}", x=13.6, y=py, state=PersonState.EXITING)
+        )
+
+    _run_until(sched, lambda: r.state == RobotState.SERVING_FOOD, max_seconds=5.0)
+    assert r.state == RobotState.SERVING_FOOD
+    _run_until(sched, lambda: order.status == DishStatus.DELIVERED, max_seconds=5.0)
+    assert order.status == DishStatus.DELIVERED

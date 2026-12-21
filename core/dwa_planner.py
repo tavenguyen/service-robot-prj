@@ -150,10 +150,18 @@ def select_lookahead_waypoint(
 
     closest_idx = 0
     best_dist = math.inf
+    arc_len = 0.0
+    best_arc_len = 0.0
     for idx, pt in enumerate(path):
+        if idx > 0:
+            prev = path[idx - 1]
+            arc_len += math.hypot(pt.x - prev.x, pt.y - prev.y)
+            if best_dist <= 0.6 and (arc_len - best_arc_len) > 2.5:
+                break
         d = math.hypot(pt.x - x, pt.y - y)
         if d < best_dist:
             best_dist = d
+            best_arc_len = arc_len
             closest_idx = idx
 
     for idx in range(closest_idx, len(path)):
