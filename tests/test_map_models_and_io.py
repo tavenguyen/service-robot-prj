@@ -148,7 +148,7 @@ def test_compute_parking_slots_geometry_and_sorting() -> None:
     zone = ParkingZone(0.5, 10.0, 4.0, 3.2)
     pickups = [PickupWaypoint("P1", 4.8, 12.2), PickupWaypoint("P2", 4.8, 10.8)]
     slots = compute_parking_slots(zone, PARKING_SLOT_SPACING, pickups)
-    assert len(slots) == 24
+    assert len(slots) == 12
 
     # Check edge margins > ROBOT_RADIUS (0.25m)
     for slot in slots:
@@ -356,7 +356,7 @@ def test_perimeter_walls_and_default_map_file() -> None:
     assert len(default_map.entrances) == 1
     assert default_map.entrances[0] == Entrance("E1", 9.2, 0.2, 1.6, 0.8)
     assert validate_map(default_map) == []
-    assert len(compute_parking_slots(default_map.kitchen.parking_zone)) == 24
+    assert len(compute_parking_slots(default_map.kitchen.parking_zone)) == 12
 
     default_path = Path("config/maps/default_map.json")
     assert default_path.is_file()

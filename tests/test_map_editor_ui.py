@@ -71,7 +71,7 @@ def test_load_default_map_summary_and_validation(qapp: QApplication) -> None:
     try:
         assert len(window.rmap.tables) == 8
         assert len(window.rmap.kitchen.pickup_waypoints) == 2
-        assert "N_max = 24 robots" in window.lbl_parking_capacity.text()
+        assert "N_max = 12 robots" in window.lbl_parking_capacity.text()
         assert validate_map(window.rmap) == []
         assert window.validation_list.count() == 1
         assert "OK" in window.validation_list.item(0).text()
@@ -99,11 +99,11 @@ def test_canvas_tools_add_wall_table_parking_and_pickup(qapp: QApplication) -> N
         assert len(new_table.chairs) == 2
         assert new_table.service_waypoint.x < new_table.x
 
-        # 3. Draw a new ParkingZone (2.6m x 2.6m -> 4x4 = 16 slots)
+        # 3. Draw a new ParkingZone (2.6m x 2.6m -> 2x2 = 4 slots at 0.90m spacing)
         window._select_tool(EditorTool.PARKING_ZONE)
         _drag_world(window, 0.5, 1.0, 3.1, 3.6)
         assert window.rmap.kitchen.parking_zone is not None
-        assert "N_max = 16 robots" in window.lbl_parking_capacity.text()
+        assert "N_max = 4 robots" in window.lbl_parking_capacity.text()
 
         # 4. Add a PickupWaypoint (P3)
         window._select_tool(EditorTool.PICKUP_WAYPOINT)
@@ -154,12 +154,12 @@ def test_inspector_edit_updates_table_and_parking_capacity(qapp: QApplication) -
         window.spin_table_x.setValue(8.5)
         assert window.rmap.tables[0].x == pytest.approx(8.5)
 
-        # Select ParkingZone and resize it to 1.3m x 1.3m (2x2 = 4 slots)
+        # Select ParkingZone and resize it to 1.3m x 1.3m (1x1 = 1 slot at 0.90m spacing)
         window.canvas.select(SelectionRef("parking_zone", 0))
         assert window.inspector_stack.currentIndex() == 3
         window.spin_pz_w.setValue(1.3)
         window.spin_pz_h.setValue(1.3)
-        assert "N_max = 4 robots" in window.lbl_parking_capacity.text()
+        assert "N_max = 1 robots" in window.lbl_parking_capacity.text()
 
         # Verify validation updates cleanly
         assert window.validation_list.count() >= 1

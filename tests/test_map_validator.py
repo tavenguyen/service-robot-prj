@@ -60,7 +60,7 @@ def test_reexports_and_default_map_audit() -> None:
     assert report.error_count == 0
     assert report.warning_count == 0
     assert report.issues == []
-    assert len(report.usable_parking_slots) == 24
+    assert len(report.usable_parking_slots) == 12
     assert report.blocked_parking_slots == []
     assert report.unreachable_targets == frozenset()
     assert report.reachable_mask.shape == (140, 200)
@@ -118,10 +118,10 @@ def test_zero_parking_capacity_and_no_usable_parking_slot() -> None:
     assert "ZERO_PARKING_CAPACITY" in _codes(rep_zero)
     assert not rep_zero.is_ready
 
-    # Parking zone big enough for 1 slot, but wall blocks that slot
+    # Parking zone big enough for 1 slot at 0.90m spacing, but wall blocks that slot
     rmap_blocked = _base_valid_map()
-    rmap_blocked.kitchen.parking_zone = ParkingZone(1.0, 7.0, 0.8, 0.8)
-    rmap_blocked.walls.append(Wall(1.2, 7.2, 0.4, 0.4))
+    rmap_blocked.kitchen.parking_zone = ParkingZone(1.0, 7.0, 1.0, 1.0)
+    rmap_blocked.walls.append(Wall(1.3, 7.3, 0.4, 0.4))
     rep_blocked = audit_map(rmap_blocked)
     assert "NO_USABLE_PARKING_SLOT" in _codes(rep_blocked)
     assert len(rep_blocked.usable_parking_slots) == 0

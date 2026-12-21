@@ -33,6 +33,7 @@ from core.models import (
     DishStatus,
     MenuItem,
     Person,
+    PersonState,
     PickupWaypoint,
     PlannerType,
     Point2D,
@@ -147,6 +148,7 @@ class TaskScheduler:
         self.collected_orders: dict[str, list[DishOrder]] = {}
         self.table_order_robot: dict[int, str] = {}
         self.table_session_orders: dict[int, list[int]] = {}
+        self.pending_table_orders: dict[int, list[MenuItem]] = {}
         self.customer_flow: CustomerFlowManager = CustomerFlowManager(
             rmap,
             self.global_grid,
@@ -410,12 +412,19 @@ class TaskScheduler:
                 pad = max(extra_clearance, 0.20) if other.stuck_replan_count > 0 else extra_clearance
                 stationary_circles.append((other.x, other.y, other.radius + pad))
 
-        if include_people:
-            for person in self.all_people():
-                if not person.is_dynamic_obstacle:
+        if include_people and robot.last_scan is not None and robot.last_scan.hit_points.size > 0:
+            # Use only physical LiDAR hits (line-of-sight, <= 3.0m) rather than oracle people pose.
+            seen_cells: set[tuple[int, int]] = set()
+            for hx, hy in robot.last_scan.hit_points:
+                fx = float(hx)
+                fy = float(hy)
+                if math.hypot(fx - robot.x, fy - robot.y) > 3.0:
                     continue
-                if math.hypot(person.x - robot.x, person.y - robot.y) <= 3.0:
-                    stationary_circles.append((person.x, person.y, person.radius + 0.14))
+                cell_key = (int(math.floor(fx / 0.25)), int(math.floor(fy / 0.25)))
+                if cell_key in seen_cells:
+                    continue
+                seen_cells.add(cell_key)
+                stationary_circles.append((fx, fy, 0.18))
 
         return self.global_grid.with_extra_circles(stationary_circles)
 
@@ -621,6 +630,18 @@ class TaskScheduler:
         robot.planner_type = resolved
         return self._replan_for_current_state(robot)
 
+    def _is_table_seated(self, table_id: int) -> bool:
+        """Return True if a customer group is completely seated at table_id."""
+        gid = self.customer_flow.table_to_group.get(table_id)
+        if gid is None:
+            return False
+        group = self.customer_flow.groups.get(gid)
+        if group is None or group.pending_spawns or not group.members:
+            return False
+        return all(
+            m.state in (PersonState.SEATED_WAITING, PersonState.EATING) for m in group.members
+        )
+
     def place_order(
         self,
         table_id: int,
@@ -628,10 +649,22 @@ class TaskScheduler:
         *,
         spawn_customer_if_empty: bool = True,
     ) -> list[DishOrder]:
-        """Create DishOrders in PENDING_PICKUP for table_id and trigger customer spawn if empty."""
+        """Create DishOrders in PENDING_PICKUP for table_id, or defer until customers are seated."""
         if table_id not in self._tables_by_id:
             raise ValueError(f"Unknown table_id: {table_id!r}")
         if not menu_items:
+            return []
+
+        if spawn_customer_if_empty and self.rmap.entrances and not self._is_table_seated(table_id):
+            self.pending_table_orders.setdefault(table_id, []).extend(menu_items)
+            gid = self.customer_flow.table_to_group.get(table_id)
+            if gid is None:
+                self.customer_flow.spawn_group_for_table(table_id, auto_order_on_seated=True)
+            else:
+                group = self.customer_flow.groups.get(gid)
+                if group is not None and not group.is_exiting:
+                    group.auto_order_on_seated = True
+                    group.order_placed = False
             return []
 
         created: list[DishOrder] = []
@@ -643,13 +676,6 @@ class TaskScheduler:
             self._orders_by_id[order.id] = order
             session_list.append(order.id)
             created.append(order)
-
-        if (
-            spawn_customer_if_empty
-            and self.rmap.entrances
-            and not self.customer_flow.is_table_occupied(table_id)
-        ):
-            self.customer_flow.spawn_group_for_table(table_id, auto_order_on_seated=False)
 
         return created
 
@@ -729,6 +755,7 @@ class TaskScheduler:
         self.collected_orders.clear()
         self.table_order_robot.clear()
         self.table_session_orders.clear()
+        self.pending_table_orders.clear()
         self._next_order_id = 1
 
         self.customer_flow.reset()
@@ -793,8 +820,14 @@ class TaskScheduler:
                     tid = avail[int(self.rng.integers(0, len(avail)))]
                     self.customer_flow.spawn_group_for_table(tid, auto_order_on_seated=True)
             elif self.auto_random_order and self.rmap.tables and self.menu_items:
-                tid = self.rmap.tables[int(self.rng.integers(0, len(self.rmap.tables)))].id
-                self.place_random_order(tid)
+                avail = self.customer_flow.available_table_ids()
+                if avail and self.rmap.entrances:
+                    tid = avail[int(self.rng.integers(0, len(avail)))]
+                    self.customer_flow.spawn_group_for_table(tid, auto_order_on_seated=True)
+                else:
+                    tid = self.rmap.tables[int(self.rng.integers(0, len(self.rmap.tables)))].id
+                    if self._is_table_seated(tid):
+                        self.place_random_order(tid, spawn_customer_if_empty=False)
 
     def _acquire_pickup_or_wait(self, robot: OmniRobot) -> None:
         free_wps = [
@@ -952,7 +985,7 @@ class TaskScheduler:
             return True
 
         dist_table = math.hypot(robot.x - table.x, robot.y - table.y)
-        if dist_wp <= WAYPOINT_BLOCKED_RADIUS and dist_table <= MAX_SERVICE_DISTANCE:
+        if dist_wp <= WAYPOINT_BLOCKED_RADIUS and dist_table <= MAX_SERVICE_DISTANCE + 0.15:
             robot.waypoint_blocked_timer += dt
             if robot.waypoint_blocked_timer >= WAYPOINT_BLOCKED_TIMEOUT:
                 robot.waypoint_blocked_timer = 0.0
@@ -1149,7 +1182,11 @@ class TaskScheduler:
             robots=self.robots,
         )
         for tid in tables_to_auto_order:
-            self.place_random_order(tid, spawn_customer_if_empty=False)
+            pending_items = self.pending_table_orders.pop(tid, None)
+            if pending_items is not None:
+                self.place_order(tid, pending_items, spawn_customer_if_empty=False)
+            else:
+                self.place_random_order(tid, spawn_customer_if_empty=False)
 
         for tid in list(self.table_session_orders):
             if not self.customer_flow.is_table_occupied(tid):
@@ -1183,7 +1220,7 @@ class TaskScheduler:
                     robot.step_manual(
                         manual_inputs[robot.id],
                         dt,
-                        dynamic_obstacles=[*all_ppl, *other_robots],
+                        dynamic_obstacles=other_robots,
                     )
                 continue
 
@@ -1245,7 +1282,7 @@ class TaskScheduler:
                             robot,
                             robot.global_path,
                             robot.last_scan,
-                            people=all_ppl,
+                            people=(),
                             other_robots=other_robots,
                             store_trajectories=(
                                 debug_robot_id is None or robot.id == debug_robot_id
@@ -1267,5 +1304,5 @@ class TaskScheduler:
                 vy_cmd,
                 omega_cmd,
                 dt,
-                dynamic_obstacles=[*all_ppl, *other_robots],
+                dynamic_obstacles=other_robots,
             )

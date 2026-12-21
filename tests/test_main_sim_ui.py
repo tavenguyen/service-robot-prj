@@ -65,7 +65,7 @@ def test_startup_defaults_and_add_robot_capacity_lock(qapp: QApplication) -> Non
         r2 = window.scheduler.get_robot("R2")
         assert r1 is not None and r1.planner_type == PlannerType.ASTAR
         assert r2 is not None and r2.planner_type == PlannerType.DIJKSTRA
-        assert window.scheduler.n_max == 24
+        assert window.scheduler.n_max == 12
 
         panel = window.control_panel
         assert panel.chk_body_frame.isChecked() is True
@@ -81,9 +81,9 @@ def test_startup_defaults_and_add_robot_capacity_lock(qapp: QApplication) -> Non
             assert panel.btn_add_robot.isEnabled() is True
             panel.btn_add_robot.click()
 
-        assert len(window.scheduler.robots) == 24
+        assert len(window.scheduler.robots) == 12
         assert panel.btn_add_robot.isEnabled() is False
-        assert panel.lbl_capacity.text() == "Robots: 24 / 24"
+        assert panel.lbl_capacity.text() == "Robots: 12 / 12"
     finally:
         window.close()
 
@@ -123,6 +123,13 @@ def test_order_dialog_and_realtime_order_table(qapp: QApplication) -> None:
 
         orders_tbl = window.control_panel.table_orders
         assert orders_tbl.columnCount() == 4
+        # Order is deferred until the spawned customer group finishes seating.
+        assert table1.id in window.scheduler.pending_table_orders
+        assert orders_tbl.rowCount() == 0
+        for _ in range(700):
+            window.step_once()
+            if orders_tbl.rowCount() >= 1:
+                break
         assert orders_tbl.rowCount() >= 1
         assert orders_tbl.item(0, 0).text() == f"Bàn {table1.id}"
         assert orders_tbl.item(0, 1).text() != ""
@@ -139,24 +146,24 @@ def test_midflight_planner_switch_updates_metrics(qapp: QApplication) -> None:
         item = window.scheduler.menu_items[0]
         window.scheduler.place_order(table1.id, [item], spawn_customer_if_empty=False)
 
-        r1 = window.scheduler.get_robot("R1")
-        assert r1 is not None
+        r_moving = None
         for _ in range(250):
             window.step_once()
-            if r1.state in (
-                RobotState.MOVING_TO_TABLE_ORDER,
-                RobotState.RETURNING_TO_PICKUP,
-                RobotState.DELIVERING_FOOD,
-            ):
+            for candidate in window.scheduler.robots:
+                if candidate.state in (
+                    RobotState.MOVING_TO_TABLE_ORDER,
+                    RobotState.RETURNING_TO_PICKUP,
+                    RobotState.DELIVERING_FOOD,
+                ):
+                    r_moving = candidate
+                    break
+            if r_moving is not None:
                 break
 
-        assert r1.state in (
-            RobotState.MOVING_TO_TABLE_ORDER,
-            RobotState.RETURNING_TO_PICKUP,
-            RobotState.DELIVERING_FOOD,
-        )
+        assert r_moving is not None
+        r1 = r_moving
         panel = window.control_panel
-        panel.combo_active_robot.setCurrentIndex(panel.combo_active_robot.findData("R1"))
+        panel.combo_active_robot.setCurrentIndex(panel.combo_active_robot.findData(r1.id))
 
         dijkstra_idx = panel.combo_planner.findData(PlannerType.DIJKSTRA.value)
         panel.combo_planner.setCurrentIndex(dijkstra_idx)
@@ -321,7 +328,7 @@ def test_pause_start_reset_and_scenario_controls(qapp: QApplication) -> None:
         table1 = window.scheduler.rmap.tables[0]
         item = window.scheduler.menu_items[0]
         created = window.scheduler.place_order(
-            table1.id, [item], spawn_customer_if_empty=True
+            table1.id, [item], spawn_customer_if_empty=False
         )
         order = created[0]
         for _ in range(5):
