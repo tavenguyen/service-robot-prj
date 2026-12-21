@@ -118,16 +118,16 @@ uv run python benchmark.py --map config/maps/vie_restaurant.json --scenario rush
 
 | Cấu hình | Đơn giao | Chưa xong | Chờ TB (s) | Quãng đường / đơn (m) | Stuck | Va chạm R-R / R-P | Plan (ms) | Nodes | Step (ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `A*, TC=ON, R=8, normal` | 6/12 | 6 | 83.28 | 52.54 | **8** | 0 / 0 | 11.02 | 2281 | 6.01 |
-| `A*, TC=OFF, R=8, normal` | 9/12 | 3 | 75.54 | 34.93 | 14 | 0 / 0 | 4.10 | 920 | 5.87 |
-| `Dijkstra, TC=ON, R=8, normal` | 7/12 | 5 | 94.22 | 44.36 | **6** | 0 / 0 | 22.31 | 5160 | 5.80 |
-| `Dijkstra, TC=OFF, R=8, normal` | 4/12 | 8 | 70.40 | 82.88 | 14 | 0 / 0 | 19.07 | 4741 | 6.48 |
+| `A*, TC=ON, R=8, normal` | **8/12** | **4** | **74.02** | **39.60** | 11 | 0 / 0 | 6.59 | **1409** | 5.93 |
+| `A*, TC=OFF, R=8, normal` | 5/12 | 7 | 81.00 | 60.30 | 10 | 0 / 0 | 6.28 | 1468 | 5.05 |
+| `Dijkstra, TC=ON, R=8, normal` | **9/12** | **3** | **70.35** | **33.88** | **5** | 0 / 0 | 18.16 | 4362 | 5.23 |
+| `Dijkstra, TC=OFF, R=8, normal` | 6/12 | 6 | 73.00 | 53.61 | 11 | 0 / 0 | 16.47 | 4310 | 5.49 |
 
-Ghi chú: `TC=ON` / `TC=OFF` lần lượt là bật / tắt `traffic_cost` (chi phí mềm tránh các hành lang đang đông robot).
+Ghi chú: `TC=ON` / `TC=OFF` lần lượt là bật / tắt `traffic_cost` (chi phí mềm đã chuẩn hóa theo kích thước ô lưới `res=0.10 m`, chống cộng chồng lấp và chặn trần `0.25`/ô).
 
-* **An toàn & tốc độ thời gian thực:** không xảy ra va chạm (`0 / 0`) trên tất cả cấu hình; chi phí mô phỏng trung bình `~6 ms/step` (thấp hơn nhiều so với ngân sách real-time `50 ms/step`).
-* **Hiệu quả giảm kẹt của `traffic_cost`:** `TC=ON` giảm mạnh số lần kẹt (`14 -> 8` trên `A*`, `14 -> 6` trên `Dijkstra`).
-* **Đánh đổi cần lưu ý:** trên `A*`, bật `TC=ON` làm tăng thời gian lập kế hoạch (`4.10 -> 11.02 ms`), số node mở rộng (`920 -> 2281`) và quãng đường/đơn (`34.93 -> 52.54 m`), là cơ sở định lượng để tiếp tục tinh chỉnh trọng số `cost_map`.
+* **An toàn & tốc độ thời gian thực:** không xảy ra va chạm (`0 / 0`) trên tất cả cấu hình; tốc độ mô phỏng trung bình `~5.2–5.9 ms/step` (thấp hơn nhiều so với ngân sách real-time `50 ms/step`).
+* **Hiệu quả của `traffic_cost` đã chuẩn hóa:** trên cả `A*` và `Dijkstra`, `TC=ON` đều **giao nhiều hơn +3 đơn** (`8/12` vs `5/12`, `9/12` vs `6/12`), giảm đơn chưa xong (`4` vs `7`, `3` vs `6`), giảm thời gian chờ TB và giảm mạnh quãng đường/đơn (`39.60` vs `60.30 m`, `33.88` vs `53.61 m`).
+* **Chi phí lập kế hoạch gọn nhẹ:** `A*, TC=ON` chỉ mất `6.59 ms` / `1409 nodes`, xấp xỉ `A*, TC=OFF` (`6.28 ms` / `1468 nodes`).
 
 ---
 

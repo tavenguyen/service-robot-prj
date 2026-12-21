@@ -115,6 +115,41 @@ def _min_static_surface_distance(rmap: RestaurantMap, x: float, y: float) -> flo
     return best
 
 
+def test_omni_headon_uses_travel_direction_not_body_theta() -> None:
+    """Two omni robots with identical body theta=0 moving opposite ways pass on opposite sides."""
+    planner = OmniDWAPlanner()
+    r1 = OmniRobot(id="R1", x=4.0, y=2.0, theta=0.0, state=RobotState.MOVING_TO_TABLE_ORDER)
+    r2 = OmniRobot(id="R2", x=5.2, y=2.0, theta=0.0, state=RobotState.MOVING_TO_TABLE_ORDER)
+
+    path1 = _straight_path(Point2D(4.0, 2.0), Point2D(8.0, 2.0))
+    path2 = _straight_path(Point2D(5.2, 2.0), Point2D(1.0, 2.0))
+
+    res1 = planner.compute_velocity(r1, path1, None, other_robots=[r2])
+    res2 = planner.compute_velocity(r2, path2, None, other_robots=[r1])
+
+    assert res1.headon_detected and res2.headon_detected
+    # R1 travels +X (right is -Y); R2 travels -X even with theta=0 (right is +Y).
+    assert res1.vy_body < -0.01
+    assert res2.vy_body > 0.01
+
+
+def test_equal_priority_headon_id_tiebreak() -> None:
+    """When two robots share the same priority, higher numeric ID yields."""
+    planner = OmniDWAPlanner()
+    r1 = OmniRobot(id="R1", x=4.0, y=2.0, theta=0.0, state=RobotState.MOVING_TO_TABLE_ORDER)
+    r2 = OmniRobot(id="R2", x=5.2, y=2.0, theta=math.pi, state=RobotState.MOVING_TO_TABLE_ORDER)
+
+    path1 = _straight_path(Point2D(4.0, 2.0), Point2D(8.0, 2.0))
+    path2 = _straight_path(Point2D(5.2, 2.0), Point2D(1.0, 2.0))
+
+    res1 = planner.compute_velocity(r1, path1, None, other_robots=[r2])
+    res2 = planner.compute_velocity(r2, path2, None, other_robots=[r1])
+
+    assert res1.headon_detected and res2.headon_detected
+    assert res1.yielding is False
+    assert res2.yielding is True
+
+
 def test_robot_priority_ordering() -> None:
     assert get_robot_priority(RobotState.DELIVERING_FOOD) == 3
     assert get_robot_priority(RobotState.MOVING_TO_TABLE_ORDER) == 2

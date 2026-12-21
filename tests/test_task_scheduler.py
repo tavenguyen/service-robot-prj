@@ -533,19 +533,107 @@ def test_parking_allocation_fills_deepest_slots_first() -> None:
     robots = [sched.add_robot() for _ in range(5)]
     assert all(r is not None for r in robots)
 
-    n = len(sched.parking_slots)
-    expected_indices = set(range(n - 5, n))
-    assert set(sched.reserved_slots.keys()) == expected_indices
-    # Front-most doorway slots (0..9) must remain free for incoming/outgoing robots.
-    for front_idx in range(10):
-        assert front_idx not in sched.reserved_slots
+    # First 5 robots must fill the deepest BACK row (y=13.25) across all columns,
+    # keeping the doorway row (y=10.55) completely open.
+    allocated_ys = [round(sched.parking_slots[idx].y, 2) for idx in sched.reserved_slots]
+    assert all(y == 13.25 for y in allocated_ys)
+    for idx, slot in enumerate(sched.parking_slots):
+        if round(slot.y, 2) == 10.55:
+            assert idx not in sched.reserved_slots
 
-    # Release the deepest slot and verify a returning robot reclaims it first.
-    deepest_idx = n - 1
+    # Release the deepest corner slot and verify a returning robot reclaims it first.
+    deepest_idx = max(
+        sched.reserved_slots.keys(),
+        key=lambda i: (round(sched.parking_slots[i].y, 2), sched.parking_slots[i].x),
+    )
     deepest_robot_id = sched.reserved_slots[deepest_idx]
     sched._release_parking_slot(deepest_robot_id)
     reclaimed = sched._allocate_parking_slot(deepest_robot_id)
     assert reclaimed == sched.parking_slots[deepest_idx]
+
+
+def test_reallocate_parking_slot_prefers_deepest_reachable_over_doorway() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(212))
+
+    r1 = sched.add_robot()
+    r2 = sched.add_robot()
+    assert r1 is not None and r2 is not None
+
+    blocked_slot = r1.assigned_parking_slot
+    assert blocked_slot is not None
+    r1.x, r1.y = 14.5, 9.2
+    r2.x, r2.y = blocked_slot.x, blocked_slot.y
+    r1.global_path = [Point2D(14.5, 9.2), blocked_slot]
+
+    new_slot = sched._reallocate_parking_slot_if_blocked(r1, force_switch=True)
+    assert new_slot is not None
+    assert new_slot != blocked_slot
+    # Must pick another back-row slot (y=13.25), NOT jump to doorway row (y=10.55).
+    assert round(new_slot.y, 2) == 13.25
+
+
+def test_dispatch_avoids_start_snapped_interior_robot() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(213))
+
+    r_in = sched.add_robot()
+    r_out = sched.add_robot()
+    b1 = sched.add_robot()
+    b2 = sched.add_robot()
+    assert all(r is not None for r in (r_in, r_out, b1, b2))
+    assert r_in is not None and r_out is not None and b1 is not None and b2 is not None
+
+    # Trap r_in inside the inflation halos of b1/b2 so A* must snap r_in's start.
+    r_in.x, r_in.y = 16.5, 11.45
+    b1.x, b1.y = 16.5, 10.95
+    b2.x, b2.y = 16.5, 11.95
+    # r_out stands cleanly just outside the parking doorway.
+    r_out.x, r_out.y = 15.6, 9.5
+
+    target = Point2D(13.0, 9.5)
+    chosen, plan = sched._select_unblocked_idle_robot([r_in, r_out], target)
+    assert chosen.id == r_out.id
+    assert plan is not None and plan.success and not plan.start_snapped
+
+
+def test_traffic_cost_map_penalties_are_scaled_and_capped() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(214))
+
+    r1 = sched.add_robot()
+    r2 = sched.add_robot()
+    r_parked = sched.add_robot()
+    assert r1 is not None and r2 is not None and r_parked is not None
+
+    # Active robot in the middle aisle with a dense overlapping path.
+    r1.state = RobotState.DELIVERING_FOOD
+    r1.x, r1.y = 9.1, 5.0
+    r1.global_path = [Point2D(9.1, 8.0 - 0.1 * k) for k in range(60)]
+
+    # Parked robot inside the parking bay must be ignored in soft traffic cost.
+    r_parked.state = RobotState.IDLE_IN_PARKING
+    r_parked.x, r_parked.y = 18.3, 13.25
+    r_parked.global_path = []
+
+    r2.state = RobotState.MOVING_TO_TABLE_ORDER
+    r2.x, r2.y = 9.1, 8.5
+    target = Point2D(9.1, 1.0)
+    cost_map = sched._build_traffic_cost_map(r2, target)
+    assert cost_map is not None
+    assert float(cost_map.max()) <= 0.25 + 1e-6
+
+    # Start and goal neighborhoods must be cleared to 0.0.
+    s_rc = sched.global_grid.world_to_grid(r2.x, r2.y)
+    g_rc = sched.global_grid.world_to_grid(target.x, target.y)
+    p_rc = sched.global_grid.world_to_grid(r_parked.x, r_parked.y)
+    assert s_rc is not None and g_rc is not None and p_rc is not None
+    assert float(cost_map[s_rc[0], s_rc[1]]) == 0.0
+    assert float(cost_map[g_rc[0], g_rc[1]]) == 0.0
+    assert float(cost_map[p_rc[0], p_rc[1]]) == 0.0
 
 
 def test_dispatch_selects_outermost_robot_with_shortest_actual_path() -> None:

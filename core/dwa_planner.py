@@ -320,7 +320,14 @@ class OmniDWAPlanner:
             1.0,
         )
         velocity_score = self._score_velocity(vx_cand, vy_cand, dist_to_goal)
-        right_hand_score = self._score_right_hand(vy_cand, headon_detected)
+        right_hand_score = self._score_right_hand(
+            vx_cand,
+            vy_cand,
+            robot.theta,
+            lh_dx,
+            lh_dy,
+            headon_detected,
+        )
 
         w_alpha, w_beta, w_gamma, w_delta = self._select_weights(
             headon_detected=headon_detected,
@@ -652,6 +659,13 @@ class OmniDWAPlanner:
             min_d = min(min_d, d_circ)
         return min_d
 
+    @staticmethod
+    def _robot_id_key(robot_id: str) -> tuple[int, str]:
+        digits = "".join(ch for ch in robot_id if ch.isdigit())
+        if digits:
+            return (int(digits), robot_id)
+        return (0, robot_id)
+
     def _detect_headon(
         self,
         robot: OmniRobot,
@@ -662,10 +676,18 @@ class OmniDWAPlanner:
         my_priority = get_robot_priority(robot.state)
         lh_dx = lookahead.x - robot.x
         lh_dy = lookahead.y - robot.y
+        lh_len = math.hypot(lh_dx, lh_dy)
         fwd_x = math.cos(robot.theta)
         fwd_y = math.sin(robot.theta)
+        travel_ux = lh_dx / lh_len if lh_len > 1e-6 else fwd_x
+        travel_uy = lh_dy / lh_len if lh_len > 1e-6 else fwd_y
+
+        my_vx_w = robot.vx * fwd_x - robot.vy * fwd_y
+        my_vy_w = robot.vx * fwd_y + robot.vy * fwd_x
+        my_key = self._robot_id_key(robot.id)
 
         headon_detected = False
+        yielding = False
         max_other_priority = 0
 
         for other in other_robots:
@@ -685,16 +707,40 @@ class OmniDWAPlanner:
             if not (in_front_lh or in_front_heading):
                 continue
 
+            # Ignore a robot moving steadily in the same direction ahead of us (not closing).
+            ovx_b = float(getattr(other, "vx", 0.0))
+            ovy_b = float(getattr(other, "vy", 0.0))
+            otheta = float(getattr(other, "theta", 0.0))
+            ocos = math.cos(otheta)
+            osin = math.sin(otheta)
+            ovx_w = ovx_b * ocos - ovy_b * osin
+            ovy_w = ovx_b * osin + ovy_b * ocos
+            o_speed = math.hypot(ovx_w, ovy_w)
+            rel_vx = my_vx_w - ovx_w
+            rel_vy = my_vy_w - ovy_w
+            closing_speed = (rel_vx * dx + rel_vy * dy) / dist
+            if (
+                o_speed > 0.05
+                and (ovx_w * travel_ux + ovy_w * travel_uy) > 0.5 * o_speed
+                and closing_speed <= 0.15
+            ):
+                continue
+
             headon_detected = True
             raw_state = getattr(other, "state", RobotState.IDLE_IN_PARKING)
             other_prio = get_robot_priority(raw_state) if isinstance(raw_state, RobotState) else 1
             if other_prio > max_other_priority:
                 max_other_priority = other_prio
+            if other_prio > my_priority or (
+                other_prio == my_priority
+                and isinstance(other_id, str)
+                and my_key > self._robot_id_key(other_id)
+            ):
+                yielding = True
 
         if not headon_detected:
             return (False, False, False)
 
-        yielding = my_priority < max_other_priority
         equal_priority = my_priority == max_other_priority
         return (True, yielding, equal_priority)
 
@@ -738,21 +784,40 @@ class OmniDWAPlanner:
 
     def _score_right_hand(
         self,
+        vx_cand: np.ndarray,
         vy_cand: np.ndarray,
+        theta: float,
+        lh_dx: float,
+        lh_dy: float,
         headon_detected: bool,
     ) -> np.ndarray:
         if not headon_detected:
             return np.zeros(vy_cand.shape[0], dtype=np.float64)
 
-        vy_lo = float(np.min(vy_cand))
-        vy_hi = float(np.max(vy_cand))
-        if vy_hi - vy_lo > 1e-9:
-            rel_right = (vy_hi - vy_cand) / (vy_hi - vy_lo)
+        lh_len = math.hypot(lh_dx, lh_dy)
+        if lh_len > 1e-6:
+            ux = lh_dx / lh_len
+            uy = lh_dy / lh_len
         else:
-            rel_right = np.where(vy_cand < -1e-9, 1.0, 0.0)
+            ux = math.cos(theta)
+            uy = math.sin(theta)
 
-        abs_right = np.clip(-vy_cand / self.config.v_max, 0.0, 1.0)
-        is_rightward = np.where(vy_cand < -1e-9, 0.5, 0.0)
+        # World-frame right vector of the travel direction (ux, uy) is (uy, -ux).
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        vx_w = vx_cand * cos_t - vy_cand * sin_t
+        vy_w = vx_cand * sin_t + vy_cand * cos_t
+        v_right = vx_w * uy - vy_w * ux
+
+        r_lo = float(np.min(v_right))
+        r_hi = float(np.max(v_right))
+        if r_hi - r_lo > 1e-9:
+            rel_right = (v_right - r_lo) / (r_hi - r_lo)
+        else:
+            rel_right = np.where(v_right > 1e-9, 1.0, 0.0)
+
+        abs_right = np.clip(v_right / self.config.v_max, 0.0, 1.0)
+        is_rightward = np.where(v_right > 1e-9, 0.5, 0.0)
         return np.clip(0.7 * rel_right + 0.3 * np.maximum(abs_right, is_rightward), 0.0, 1.0)
 
     def _select_weights(
