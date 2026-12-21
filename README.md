@@ -96,9 +96,44 @@ Bạn cũng có thể nạp bản đồ ngay trong giao diện qua menu `File ->
 
 ---
 
-## 5. Kiểm thử và kiểm tra mã nguồn
+## 5. Benchmark và đánh giá thuật toán (`benchmark.py`)
+
+Công cụ benchmark chạy headless (không cần giao diện PyQt5) với luồng khách hàng tất định dùng chung giữa các thuật toán để so sánh công bằng `A*` vs `Dijkstra` và ablation bản đồ chi phí tắc nghẽn (`TC=ON` / `TC=OFF`).
+
+### Cách chạy
+
+So sánh nhanh trên `vie_restaurant.json` (kịch bản `normal`, 8 robot, pha tạo đơn `60s` + pha rút đơn `80s`, có nhiễu LiDAR):
 
 ```powershell
-uv run ruff check core ui tests main_sim.py map_editor.py
+uv run python benchmark.py --map config/maps/vie_restaurant.json --scenario normal --robots 8 --duration 60 --drain 80 --planners A* Dijkstra --compare-traffic-cost --seeds 1
+```
+
+Chạy kịch bản giờ cao điểm (`rush_hour`) với nhiều seed và xuất báo cáo CSV/JSON:
+
+```powershell
+uv run python benchmark.py --map config/maps/vie_restaurant.json --scenario rush_hour --robots 12 --duration 120 --drain 120 --planners A* Dijkstra --compare-traffic-cost --seeds 1 2 3 --export-csv results.csv --export-json results.json
+```
+
+### Kết quả chạy mẫu (`vie_restaurant.json`, `normal`, 8 robot, `60s + 80s`, `seed=1`, `lidar_noise=True`)
+
+| Cấu hình | Đơn giao | Chưa xong | Chờ TB (s) | Quãng đường / đơn (m) | Stuck | Va chạm R-R / R-P | Plan (ms) | Nodes | Step (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `A*, TC=ON, R=8, normal` | 6/12 | 6 | 83.28 | 52.54 | **8** | 0 / 0 | 11.02 | 2281 | 6.01 |
+| `A*, TC=OFF, R=8, normal` | 9/12 | 3 | 75.54 | 34.93 | 14 | 0 / 0 | 4.10 | 920 | 5.87 |
+| `Dijkstra, TC=ON, R=8, normal` | 7/12 | 5 | 94.22 | 44.36 | **6** | 0 / 0 | 22.31 | 5160 | 5.80 |
+| `Dijkstra, TC=OFF, R=8, normal` | 4/12 | 8 | 70.40 | 82.88 | 14 | 0 / 0 | 19.07 | 4741 | 6.48 |
+
+Ghi chú: `TC=ON` / `TC=OFF` lần lượt là bật / tắt `traffic_cost` (chi phí mềm tránh các hành lang đang đông robot).
+
+* **An toàn & tốc độ thời gian thực:** không xảy ra va chạm (`0 / 0`) trên tất cả cấu hình; chi phí mô phỏng trung bình `~6 ms/step` (thấp hơn nhiều so với ngân sách real-time `50 ms/step`).
+* **Hiệu quả giảm kẹt của `traffic_cost`:** `TC=ON` giảm mạnh số lần kẹt (`14 -> 8` trên `A*`, `14 -> 6` trên `Dijkstra`).
+* **Đánh đổi cần lưu ý:** trên `A*`, bật `TC=ON` làm tăng thời gian lập kế hoạch (`4.10 -> 11.02 ms`), số node mở rộng (`920 -> 2281`) và quãng đường/đơn (`34.93 -> 52.54 m`), là cơ sở định lượng để tiếp tục tinh chỉnh trọng số `cost_map`.
+
+---
+
+## 6. Kiểm thử và kiểm tra mã nguồn
+
+```powershell
+uv run ruff check core ui tests main_sim.py map_editor.py benchmark.py
 uv run pytest -v
 ```

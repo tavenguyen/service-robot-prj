@@ -77,6 +77,7 @@ class CustomerFlowManager:
         self._entrances_by_id: dict[str, Entrance] = {e.id: e for e in rmap.entrances}
         self._next_group_id: int = 1
         self._next_person_idx: int = 1
+        self.replan_count: int = 0
 
     def is_table_occupied(self, table_id: int) -> bool:
         """Return True if a customer group is currently assigned to table_id."""
@@ -394,6 +395,7 @@ class CustomerFlowManager:
         robots: Sequence[Any],
     ) -> None:
         """Replan a stuck customer and coordinate nearby same-group members to detour together."""
+        self.replan_count += 1
         self._replan_single_member(group, member, robots)
         for other in group.members:
             if (
@@ -573,3 +575,4 @@ class CustomerFlowManager:
         self.table_to_group.clear()
         self._next_group_id = 1
         self._next_person_idx = 1
+        self.replan_count = 0

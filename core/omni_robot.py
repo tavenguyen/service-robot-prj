@@ -472,6 +472,7 @@ class OmniRobot:
     global_path: list[Point2D] = field(default_factory=list)
     last_plan_time_ms: float = 0.0
     last_visited_nodes: int = 0
+    plan_count: int = 0
     total_distance: float = 0.0
     local_grid: LocalOccupancyGrid = field(default_factory=LocalOccupancyGrid)
     last_scan: LidarScan | None = None

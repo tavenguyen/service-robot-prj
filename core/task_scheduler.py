@@ -101,6 +101,7 @@ class TaskScheduler:
         lidar: Lidar2D | None = None,
         dwa_planner: OmniDWAPlanner | None = None,
         lidar_noise: bool = True,
+        enable_traffic_cost: bool = True,
         rng: np.random.Generator | None = None,
     ) -> None:
         self.rmap: RestaurantMap = rmap
@@ -117,6 +118,7 @@ class TaskScheduler:
             )
         )
         self.lidar_noise: bool = bool(lidar_noise)
+        self.enable_traffic_cost: bool = bool(enable_traffic_cost)
 
         if menu_items is None:
             self.menu_items: list[MenuItem] = (
@@ -478,7 +480,8 @@ class TaskScheduler:
         aware_grid = self._planning_grid_for(robot, include_people=include_people)
         cost_map = (
             self._build_traffic_cost_map(robot)
-            if robot.state
+            if self.enable_traffic_cost
+            and robot.state
             in (
                 RobotState.MOVING_TO_TABLE_ORDER,
                 RobotState.RETURNING_TO_PICKUP,
@@ -517,6 +520,7 @@ class TaskScheduler:
         robot.global_path = list(result.path)
         robot.last_plan_time_ms = result.plan_time_ms
         robot.last_visited_nodes = result.visited_nodes
+        robot.plan_count += 1
         return result
 
     def _replan_for_current_state(self, robot: OmniRobot) -> PlanResult | None:
@@ -844,6 +848,7 @@ class TaskScheduler:
             robot.last_safety_brake = None
             robot.last_plan_time_ms = 0.0
             robot.last_visited_nodes = 0
+            robot.plan_count = 0
             robot.total_distance = 0.0
             robot.tray.clear()
             robot.target_table_id = None
@@ -1029,6 +1034,7 @@ class TaskScheduler:
                 robot.global_path = list(pre_plan.path)
                 robot.last_plan_time_ms = pre_plan.plan_time_ms
                 robot.last_visited_nodes = pre_plan.visited_nodes
+                robot.plan_count += 1
             else:
                 self._plan_robot_to(robot, wp)
 
