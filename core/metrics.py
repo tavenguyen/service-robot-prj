@@ -369,7 +369,12 @@ def _mean(values: Sequence[float | int]) -> float:
     return float(sum(values) / len(values))
 
 
-def run_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
+def run_benchmark(
+    config: BenchmarkConfig,
+    *,
+    rmap: RestaurantMap | None = None,
+    menu_items: Sequence[MenuItem] | None = None,
+) -> BenchmarkResult:
     """Run a realistic 2-phase (load + drain) headless benchmark and return all KPIs."""
     preset = _resolve_preset(config.scenario)
     duration_s = preset.duration_s if config.duration_s is None else float(config.duration_s)
@@ -381,13 +386,13 @@ def run_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
         preset.roaming_people if config.roaming_people is None else int(config.roaming_people)
     )
 
-    rmap = load_map(config.map_path)
-    menu_items = load_menu(config.menu_path)
-    menu_by_id = {item.id: item for item in menu_items}
+    resolved_map = load_map(config.map_path) if rmap is None else rmap
+    resolved_menu = list(load_menu(config.menu_path)) if menu_items is None else list(menu_items)
+    menu_by_id = {item.id: item for item in resolved_menu}
 
     workload = generate_customer_workload(
-        rmap,
-        menu_items,
+        resolved_map,
+        resolved_menu,
         seed=config.seed,
         duration_s=duration_s,
         interval_s=interval_s,
@@ -396,8 +401,8 @@ def run_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
     )
 
     sched = TaskScheduler(
-        rmap,
-        menu_items,
+        resolved_map,
+        resolved_menu,
         lidar_noise=config.lidar_noise,
         enable_traffic_cost=config.enable_traffic_cost,
         rng=np.random.default_rng(config.seed),

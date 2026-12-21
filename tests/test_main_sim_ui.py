@@ -370,3 +370,86 @@ def test_pause_start_reset_and_scenario_controls(qapp: QApplication) -> None:
             assert robot.state == RobotState.IDLE_IN_PARKING
     finally:
         window.close()
+
+
+def test_fleet_profile_cache_display_and_flexible_user_add_remove(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    from core.fleet_optimizer import (
+        CandidateFleetMetrics,
+        FleetProfile,
+        compute_map_fingerprint,
+        save_fleet_profile,
+    )
+    from core.map_io import load_map
+
+    cache_file = tmp_path / "fleet_profiles.json"
+    rmap = load_map("config/maps/default_map.json")
+
+    # 1. Without cache, panel shows uncached status and disables apply button.
+    window = MainSimWindow(
+        Path("config/maps/default_map.json"),
+        Path("config/menu.json"),
+        auto_start=False,
+        fleet_profiles_path=cache_file,
+    )
+    try:
+        panel = window.control_panel
+        assert "Chưa có" in panel.lbl_recommended_robots.text()
+        assert panel.btn_apply_recommended.isEnabled() is False
+    finally:
+        window.close()
+
+    # 2. With cached R* = 6, panel shows recommendation immediately and lets user apply or override.
+    profile = FleetProfile(
+        map_hash=compute_map_fingerprint(rmap),
+        map_name="default_map.json",
+        n_max=12,
+        scenario="normal",
+        planner="A*",
+        seeds=(1, 2, 3),
+        duration_s=60.0,
+        drain_s=100.0,
+        recommended_robots=6,
+        candidates=(
+            CandidateFleetMetrics(
+                n_robots=6,
+                seeds=3,
+                completion_rate=0.95,
+                avg_delivered=11.4,
+                avg_orders_created=12.0,
+                avg_uncompleted=0.6,
+                avg_wait_s=50.0,
+                avg_stuck=1.0,
+                avg_dist_per_order=25.0,
+                total_collisions=0,
+                avg_step_ms=4.0,
+                score=70.0,
+            ),
+        ),
+        updated_at="2026-12-21T00:00:00Z",
+        git_commit="test",
+    )
+    save_fleet_profile(profile, cache_path=cache_file)
+
+    window2 = MainSimWindow(
+        Path("config/maps/default_map.json"),
+        Path("config/menu.json"),
+        auto_start=False,
+        fleet_profiles_path=cache_file,
+    )
+    try:
+        panel = window2.control_panel
+        assert "R* = 6" in panel.lbl_recommended_robots.text()
+        assert panel.btn_apply_recommended.isEnabled() is True
+
+        panel.btn_apply_recommended.click()
+        assert len(window2.scheduler.robots) == 6
+
+        # User can still freely add more robots beyond R* up to n_max.
+        panel.btn_add_robot.click()
+        assert len(window2.scheduler.robots) == 7
+        assert panel.btn_add_robot.isEnabled() is True
+    finally:
+        window2.close()

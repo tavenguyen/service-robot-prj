@@ -19,12 +19,18 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from core.fleet_optimizer import (
+    DEFAULT_FLEET_PROFILES_PATH,
+    FleetProfile,
+    load_fleet_profile,
+)
 from core.map_io import MapFormatError, create_default_map, load_map
 from core.menu_io import MenuFormatError, load_menu
 from core.models import SIM_DT, MenuItem, PlannerType, RestaurantMap
 from core.omni_robot import ManualKeyInput, OmniRobot
 from core.task_scheduler import TaskScheduler
 from ui.control_panel import ControlPanel
+from ui.fleet_optimizer_dialog import FleetOptimizerDialog
 from ui.order_dialog import OrderDialog
 from ui.sim_canvas import DebugLayerConfig, SimCanvas
 
@@ -53,6 +59,7 @@ class MainSimWindow(QMainWindow):
         menu_path: Path | str | None = None,
         *,
         auto_start: bool = True,
+        fleet_profiles_path: Path | str = DEFAULT_FLEET_PROFILES_PATH,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Restaurant Robot Simulator")
@@ -62,6 +69,10 @@ class MainSimWindow(QMainWindow):
         menu_items = self._load_initial_menu(menu_path)
 
         self._map_name: str = map_name
+        self._menu_path: Path = Path(menu_path) if menu_path is not None else DEFAULT_MENU_PATH
+        self._fleet_profiles_path: Path = Path(fleet_profiles_path)
+        self._fleet_profile: FleetProfile | None = None
+        self._interactive_prompts: bool = bool(auto_start)
         self._cursor_world: tuple[float, float] = (0.0, 0.0)
         self._pressed_keys: set[int] = set()
         self._app_filter_installed: bool = False
@@ -90,6 +101,7 @@ class MainSimWindow(QMainWindow):
         self.sim_timer.setInterval(SIM_TIMER_INTERVAL_MS)
         self.sim_timer.timeout.connect(self.step_once)
 
+        self._refresh_fleet_profile(prompt_if_missing=self._interactive_prompts)
         self._sync_ui()
         if auto_start:
             self.sim_timer.start()
@@ -139,6 +151,9 @@ class MainSimWindow(QMainWindow):
         self.action_reset_zoom = QAction("Reset Zoom (50 px/m)", self)
         self.action_reset_zoom.triggered.connect(self.canvas.reset_zoom)
 
+        self.action_find_optimal_robots = QAction("Tìm số robot tối ưu (R*)...", self)
+        self.action_find_optimal_robots.triggered.connect(self.open_fleet_optimizer_dialog)
+
     def _init_menus(self) -> None:
         menu_bar = self.menuBar()
         file_menu = menu_bar.addMenu("File")
@@ -150,6 +165,9 @@ class MainSimWindow(QMainWindow):
         view_menu.addAction(self.action_zoom_in)
         view_menu.addAction(self.action_zoom_out)
         view_menu.addAction(self.action_reset_zoom)
+
+        tools_menu = menu_bar.addMenu("Tools")
+        tools_menu.addAction(self.action_find_optimal_robots)
 
     def _init_central_layout(self) -> None:
         central = QWidget(self)
@@ -186,6 +204,12 @@ class MainSimWindow(QMainWindow):
 
         self.control_panel.add_robot_requested.connect(self._on_add_robot)
         self.control_panel.remove_robot_requested.connect(self._on_remove_robot)
+        self.control_panel.apply_recommended_robots_requested.connect(
+            self._on_apply_recommended_robots
+        )
+        self.control_panel.open_fleet_optimizer_requested.connect(
+            self.open_fleet_optimizer_dialog
+        )
         self.control_panel.active_robot_changed.connect(self._on_robot_selected)
         self.control_panel.manual_mode_toggled.connect(self._on_manual_mode_toggled)
         self.control_panel.planner_changed.connect(self._on_planner_changed)
@@ -350,8 +374,85 @@ class MainSimWindow(QMainWindow):
             self.scheduler.robots[0].id if self.scheduler.robots else None
         )
         self.canvas.set_scheduler(self.scheduler)
+        self._refresh_fleet_profile(prompt_if_missing=self._interactive_prompts)
         self._sync_ui()
         return True
+
+    def _refresh_fleet_profile(self, *, prompt_if_missing: bool = False) -> None:
+        """Check content-hashed cache for the active map and update ControlPanel."""
+        self._fleet_profile = load_fleet_profile(
+            self.scheduler.rmap,
+            cache_path=self._fleet_profiles_path,
+        )
+        self.control_panel.set_fleet_profile(self._fleet_profile)
+        if prompt_if_missing and self._fleet_profile is None and self.scheduler.n_max > 0:
+            QTimer.singleShot(0, self._prompt_missing_fleet_profile)
+
+    def _prompt_missing_fleet_profile(self) -> None:
+        if self._fleet_profile is not None or not self.isVisible():
+            return
+        reply = QMessageBox.question(
+            self,
+            "Chưa có số robot tối ưu (R*)",
+            f"Bản đồ '{self._map_name}' chưa có dữ liệu số robot tối ưu R* "
+            f"(hoặc cấu trúc bản đồ đã thay đổi).\n\n"
+            f"Bạn có muốn mở công cụ benchmark tìm R* và lưu lại ngay bây giờ không?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self.open_fleet_optimizer_dialog()
+
+    def set_robot_count(self, target_count: int) -> int:
+        """Adjust fleet size to target_count clamped to [0, n_max]."""
+        desired = max(0, min(int(target_count), self.scheduler.n_max))
+        while len(self.scheduler.robots) < desired and self.scheduler.can_add_robot:
+            robot = self.scheduler.add_robot(PlannerType.ASTAR)
+            if robot is None:
+                break
+            if self._active_robot_id is None:
+                self._active_robot_id = robot.id
+        while len(self.scheduler.robots) > desired and self.scheduler.robots:
+            self.scheduler.remove_robot(self.scheduler.robots[-1].id)
+        self._pressed_keys.clear()
+        self._sync_ui()
+        return len(self.scheduler.robots)
+
+    def _on_apply_recommended_robots(self) -> None:
+        if self._fleet_profile is not None and self._fleet_profile.recommended_robots > 0:
+            self.set_robot_count(self._fleet_profile.recommended_robots)
+
+    def open_fleet_optimizer_dialog(self) -> None:
+        """Open FleetOptimizerDialog; pause sim during modal dialog and apply if accepted."""
+        was_running = not self.scheduler.is_paused
+        if was_running:
+            self.scheduler.pause()
+
+        dlg = FleetOptimizerDialog(
+            self.scheduler.rmap,
+            map_name=self._map_name,
+            n_max=self.scheduler.n_max,
+            menu_path=self._menu_path,
+            cache_path=self._fleet_profiles_path,
+            initial_profile=self._fleet_profile,
+            parent=self,
+        )
+        accepted = dlg.exec_() == FleetOptimizerDialog.Accepted
+
+        if dlg.current_profile is not None:
+            self._fleet_profile = dlg.current_profile
+            self.control_panel.set_fleet_profile(self._fleet_profile)
+        else:
+            self._refresh_fleet_profile(prompt_if_missing=False)
+
+        if accepted:
+            chosen = dlg.selected_robot_count()
+            if chosen is not None:
+                self.set_robot_count(chosen)
+
+        if was_running:
+            self.scheduler.resume()
+        self._sync_ui()
 
     def _on_load_map_dialog(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -429,8 +530,9 @@ class MainSimWindow(QMainWindow):
 def main() -> int:
     """Launch the Restaurant Robot Simulator GUI application."""
     app = QApplication(sys.argv)
+    initial_map: str | None = sys.argv[1] if len(sys.argv) > 1 else None
     try:
-        window = MainSimWindow()
+        window = MainSimWindow(initial_map_path=initial_map)
     except (OSError, MapFormatError, MenuFormatError) as exc:
         QMessageBox.critical(None, "Startup Error", str(exc))
         return 1

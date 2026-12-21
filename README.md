@@ -23,9 +23,10 @@ Thư mục `config/` tách riêng thực đơn và các file bản đồ:
 ```text
 config/
 ├── menu.json                   # Thực đơn nhà hàng Việt Nam (26 món, 5 nhóm)
+├── fleet_profiles.json         # Cache số lượng robot tối ưu (R*) theo mã băm SHA-256 của bản đồ
 └── maps/                       # Thư mục chứa toàn bộ file bản đồ (.json)
-    ├── default_map.json        # Bản đồ mặc định (20m x 14m, 8 bàn, 24 ô đỗ)
-    └── vie_restaurant.json     # Bản đồ nhà hàng mẫu lớn (20m x 14m, 26 bàn, 35 ô đỗ)
+    ├── default_map.json        # Bản đồ mặc định (20m x 14m, 8 bàn, 12 ô đỗ)
+    └── vie_restaurant.json     # Bản đồ nhà hàng mẫu lớn (20m x 14m, 26 bàn, 20 ô đỗ)
 ```
 
 ---
@@ -90,6 +91,7 @@ Bạn cũng có thể nạp bản đồ ngay trong giao diện qua menu `File ->
 2. Bật/tắt độc lập 6 lớp debug: `Global Grid`, `Local Occupancy Grid` ($8\text{m} \times 8\text{m}$), `Planned Path`, `LiDAR 360°` ($120$ tia), `DWA Trajectories`, `Body Frame` (trục `X` đỏ / `Y` xanh lá và 3 bánh xe omni).
 3. Quản lý đội robot và đối chiếu thuật toán ở panel bên phải (30% cửa sổ):
    * `+ Add Robot` (giới hạn theo sức chứa $N_{\max}$ của `parking_zone`) và `- Remove Robot` (trả đơn đang nhận về hàng đợi).
+   * Gợi ý số robot tối ưu $R^*$ tự động từ cache `config/fleet_profiles.json` (tự nhận diện khi bản đồ thay đổi qua mã băm SHA-256), kèm nút `Dùng R*` và `Tìm R*...` (hoặc menu `Tools -> Tìm số robot tối ưu (R*)...`). Người dùng vẫn toàn quyền tự thêm/bớt robot tùy ý $\le N_{\max}$.
    * Chuyển `A*` $\leftrightarrow$ `Dijkstra` riêng cho từng robot để so sánh `Plan Time (ms)`, `Visited Nodes` và `Distance (m)`.
    * Chế độ `Manual` dùng `W/S` để tiến/lùi, `A/D` để trượt trái/phải, `Q/E` để xoay theo Body Frame, kèm lớp chặn va chạm `Hard Safety Brake` ($d_{\text{safe}} = 0.33\text{ m}$).
 4. Điều khiển kịch bản mô phỏng: `Auto Customer Flow`, `Auto Random Order` kèm slider chu kỳ, slider `Roaming People` ($0 - 15$) và các nút `Start` / `Pause` / `Reset`.
@@ -112,6 +114,12 @@ Chạy kịch bản giờ cao điểm (`rush_hour`) với nhiều seed và xuấ
 
 ```powershell
 uv run python benchmark.py --map config/maps/vie_restaurant.json --scenario rush_hour --robots 12 --duration 120 --drain 120 --planners A* Dijkstra --compare-traffic-cost --seeds 1 2 3 --export-csv results.csv --export-json results.json
+```
+
+Tìm số lượng robot tối ưu $R^*$ cho một bản đồ và lưu cache (tự bỏ qua chạy lại nếu bản đồ không đổi; thêm `--force` để ép chạy lại):
+
+```powershell
+uv run python benchmark.py --find-optimal --map config/maps/vie_restaurant.json --scenario normal --seeds 1 2 3
 ```
 
 ### Kết quả chạy mẫu (`vie_restaurant.json`, `normal`, 8 robot, `60s + 80s`, `seed=1`, `lidar_noise=True`)

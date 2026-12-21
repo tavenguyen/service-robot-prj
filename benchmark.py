@@ -4,7 +4,17 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from pathlib import Path
 
+from core.fleet_optimizer import (
+    DEFAULT_FLEET_PROFILES_PATH,
+    DEFAULT_OPTIMIZER_DRAIN_S,
+    DEFAULT_OPTIMIZER_DURATION_S,
+    find_optimal_fleet_size,
+    format_fleet_profile_table,
+    load_fleet_profile,
+)
+from core.map_io import load_map
 from core.metrics import (
     BenchmarkConfig,
     BenchmarkResult,
@@ -51,8 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--robots",
         type=int,
         nargs="+",
-        default=[10],
-        help="One or more robot fleet sizes to test (default: 10)",
+        default=None,
+        help="One or more robot fleet sizes to test (default: 10, or auto-sweep for --find-optimal)",
     )
     parser.add_argument(
         "--roaming",
@@ -117,11 +127,79 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to save summary and per-seed KPIs as JSON",
     )
+    parser.add_argument(
+        "--find-optimal",
+        action="store_true",
+        help="Find optimal robot count R* for the map (uses content-hash cache unless --force)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Ignore cached fleet profile and re-run optimization when --find-optimal is set",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel worker processes for --find-optimal (default: auto)",
+    )
+    parser.add_argument(
+        "--cache-path",
+        default=str(DEFAULT_FLEET_PROFILES_PATH),
+        help=f"Fleet profile cache JSON path (default: {DEFAULT_FLEET_PROFILES_PATH})",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.find_optimal:
+        rmap = load_map(args.map)
+        map_name = Path(args.map).name
+        if not args.force:
+            cached = load_fleet_profile(rmap, scenario=args.scenario, cache_path=args.cache_path)
+            if cached is not None:
+                print(
+                    f"[cache hit] {map_name} (hash={cached.map_hash}, n_max={cached.n_max}, "
+                    f"scenario={cached.scenario}) -> R* = {cached.recommended_robots} robots"
+                )
+                print()
+                print(format_fleet_profile_table(cached))
+                return 0
+
+        def _on_progress(done: int, total: int, res: BenchmarkResult) -> None:
+            print(
+                f"[{done}/{total}] R={res.n_robots} seed={res.seed}: "
+                f"delivered={res.orders_delivered}/{res.orders_created} "
+                f"wait={res.avg_table_wait_s}s stuck={res.stuck_events} "
+                f"coll={res.collision_robot_robot + res.collision_robot_person}"
+            )
+
+        candidates = args.robots
+        profile = find_optimal_fleet_size(
+            rmap,
+            map_name=map_name,
+            menu_path=args.menu,
+            scenario=args.scenario,
+            planner=args.planners[0],
+            seeds=args.seeds,
+            candidates=candidates,
+            duration_s=DEFAULT_OPTIMIZER_DURATION_S if args.duration is None else args.duration,
+            drain_s=DEFAULT_OPTIMIZER_DRAIN_S if args.drain is None else args.drain,
+            enable_traffic_cost=not args.no_traffic_cost,
+            lidar_noise=not args.no_lidar_noise,
+            max_workers=args.workers,
+            save_to_cache=True,
+            cache_path=args.cache_path,
+            progress_callback=_on_progress,
+        )
+        print(
+            f"\n[optimal] {map_name} (hash={profile.map_hash}, n_max={profile.n_max}, "
+            f"scenario={profile.scenario}) -> Recommended R* = {profile.recommended_robots} robots"
+        )
+        print(f"Saved cache -> {args.cache_path}\n")
+        print(format_fleet_profile_table(profile))
+        return 0
     if args.compare_traffic_cost:
         tc_modes = [True, False]
     elif args.no_traffic_cost:
@@ -129,8 +207,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         tc_modes = [True]
 
+    robot_counts = args.robots if args.robots is not None else [10]
     results: list[BenchmarkResult] = []
-    for n_robots in args.robots:
+    for n_robots in robot_counts:
         for planner in args.planners:
             for tc in tc_modes:
                 for seed in args.seeds:

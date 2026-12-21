@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from core.fleet_optimizer import FleetProfile
 from core.models import ROBOT_TRAY_CAPACITY, PlannerType
 from core.task_scheduler import TaskScheduler
 
@@ -30,6 +31,8 @@ class ControlPanel(QWidget):
 
     add_robot_requested = pyqtSignal()
     remove_robot_requested = pyqtSignal(str)
+    apply_recommended_robots_requested = pyqtSignal()
+    open_fleet_optimizer_requested = pyqtSignal()
     active_robot_changed = pyqtSignal(str)
     manual_mode_toggled = pyqtSignal(bool)
     planner_changed = pyqtSignal(str, str)
@@ -81,6 +84,16 @@ class ControlPanel(QWidget):
         fleet_btn_row.addWidget(self.btn_remove_robot)
         fleet_btn_row.addWidget(self.lbl_capacity)
         layout.addLayout(fleet_btn_row)
+
+        recommend_row = QHBoxLayout()
+        self.lbl_recommended_robots = QLabel("Gợi ý R*: Chưa có", group)
+        self.btn_apply_recommended = QPushButton("Dùng R*", group)
+        self.btn_apply_recommended.setEnabled(False)
+        self.btn_find_optimal = QPushButton("Tìm R*...", group)
+        recommend_row.addWidget(self.lbl_recommended_robots, stretch=1)
+        recommend_row.addWidget(self.btn_apply_recommended)
+        recommend_row.addWidget(self.btn_find_optimal)
+        layout.addLayout(recommend_row)
 
         selector_form = QFormLayout()
         selector_form.setContentsMargins(0, 0, 0, 0)
@@ -200,6 +213,8 @@ class ControlPanel(QWidget):
     def _connect_signals(self) -> None:
         self.btn_add_robot.clicked.connect(self._on_add_robot_clicked)
         self.btn_remove_robot.clicked.connect(self._on_remove_robot_clicked)
+        self.btn_apply_recommended.clicked.connect(self._on_apply_recommended_clicked)
+        self.btn_find_optimal.clicked.connect(self._on_find_optimal_clicked)
         self.combo_active_robot.currentIndexChanged.connect(self._on_active_robot_changed)
         self.btn_toggle_manual.toggled.connect(self._on_manual_toggled)
         self.combo_planner.currentIndexChanged.connect(self._on_planner_changed)
@@ -232,6 +247,37 @@ class ControlPanel(QWidget):
         robot_id = self.selected_robot_id()
         if robot_id is not None:
             self.remove_robot_requested.emit(robot_id)
+
+    def _on_apply_recommended_clicked(self) -> None:
+        if not self._syncing:
+            self.apply_recommended_robots_requested.emit()
+
+    def _on_find_optimal_clicked(self) -> None:
+        if not self._syncing:
+            self.open_fleet_optimizer_requested.emit()
+
+    def set_fleet_profile(self, profile: FleetProfile | None) -> None:
+        """Display cached optimal robot count (R*) or uncached status on the panel."""
+        if profile is None or profile.recommended_robots <= 0:
+            self.lbl_recommended_robots.setText("Gợi ý R*: Chưa có")
+            self.lbl_recommended_robots.setToolTip(
+                "Bản đồ này chưa có dữ liệu R* (hoặc đã thay đổi). Bấm 'Tìm R*...' để benchmark."
+            )
+            self.btn_apply_recommended.setText("Dùng R*")
+            self.btn_apply_recommended.setEnabled(False)
+            return
+
+        r_star = profile.recommended_robots
+        self.lbl_recommended_robots.setText(f"Gợi ý: R* = {r_star} ({profile.scenario})")
+        best = profile.best_candidate
+        if best is not None:
+            self.lbl_recommended_robots.setToolTip(
+                f"Đã lưu cache (hash={profile.map_hash}, seeds={list(profile.seeds)}): "
+                f"hoàn thành {best.completion_rate * 100.0:.1f}%, chờ TB {best.avg_wait_s:.1f}s, "
+                f"stuck TB {best.avg_stuck:.2f}, điểm {best.score:.1f}"
+            )
+        self.btn_apply_recommended.setText(f"Dùng R* ({r_star})")
+        self.btn_apply_recommended.setEnabled(True)
 
     def _on_active_robot_changed(self, _index: int) -> None:
         if self._syncing:
