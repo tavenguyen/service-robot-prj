@@ -427,6 +427,47 @@ class TaskScheduler:
 
         return self.global_grid.with_extra_circles(stationary_circles)
 
+    def _build_traffic_cost_map(self, robot: OmniRobot) -> np.ndarray | None:
+        """Build a soft congestion cost map from other robots' poses and active paths."""
+        has_traffic = any(
+            other is not robot
+            and (
+                bool(other.global_path)
+                or other.state not in (RobotState.IDLE_IN_PARKING, RobotState.WAITING_PICKUP_SLOT)
+            )
+            for other in self.robots
+        )
+        if not has_traffic:
+            return None
+
+        grid = self.global_grid
+        rows, cols = grid.rows, grid.cols
+        cost_map = np.zeros((rows, cols), dtype=np.float32)
+
+        for other in self.robots:
+            if other is robot:
+                continue
+            rc = grid.world_to_grid(other.x, other.y)
+            if rc is not None:
+                r0 = max(0, rc[0] - 4)
+                r1 = min(rows, rc[0] + 5)
+                c0 = max(0, rc[1] - 4)
+                c1 = min(cols, rc[1] + 5)
+                cost_map[r0:r1, c0:c1] += 0.60
+
+            if other.global_path:
+                for pt in other.global_path[::2]:
+                    prc = grid.world_to_grid(pt.x, pt.y)
+                    if prc is None:
+                        continue
+                    r0 = max(0, prc[0] - 2)
+                    r1 = min(rows, prc[0] + 3)
+                    c0 = max(0, prc[1] - 2)
+                    c1 = min(cols, prc[1] + 3)
+                    cost_map[r0:r1, c0:c1] += 0.18
+
+        return cost_map
+
     def _plan_robot_to(
         self,
         robot: OmniRobot,
@@ -435,12 +476,24 @@ class TaskScheduler:
         include_people: bool = False,
     ) -> PlanResult:
         aware_grid = self._planning_grid_for(robot, include_people=include_people)
+        cost_map = (
+            self._build_traffic_cost_map(robot)
+            if robot.state
+            in (
+                RobotState.MOVING_TO_TABLE_ORDER,
+                RobotState.RETURNING_TO_PICKUP,
+                RobotState.AT_PICKUP_COUNTER,
+                RobotState.DELIVERING_FOOD,
+            )
+            else None
+        )
         result = plan_path(
             aware_grid,
             robot.position,
             target,
             robot.planner_type,
             snap_goal_to_free=True,
+            cost_map=cost_map,
         )
         if not result.success and include_people:
             aware_grid = self._planning_grid_for(robot, include_people=False)
@@ -450,6 +503,7 @@ class TaskScheduler:
                 target,
                 robot.planner_type,
                 snap_goal_to_free=True,
+                cost_map=cost_map,
             )
         if not result.success:
             result = plan_path(
@@ -458,6 +512,7 @@ class TaskScheduler:
                 target,
                 robot.planner_type,
                 snap_goal_to_free=True,
+                cost_map=cost_map,
             )
         robot.global_path = list(result.path)
         robot.last_plan_time_ms = result.plan_time_ms

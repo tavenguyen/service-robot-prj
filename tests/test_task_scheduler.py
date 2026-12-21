@@ -748,3 +748,26 @@ def test_wide_table_t19_delivers_when_service_waypoint_blocked_by_people() -> No
     assert r.state == RobotState.SERVING_FOOD
     _run_until(sched, lambda: order.status == DishStatus.DELIVERED, max_seconds=5.0)
     assert order.status == DishStatus.DELIVERED
+
+
+def test_traffic_cost_map_spreads_robots_across_parallel_aisles() -> None:
+    rmap = load_map("config/maps/vie_restaurant.json")
+    menu = load_menu("config/menu.json")
+    sched = TaskScheduler(rmap, menu, lidar_noise=False, rng=np.random.default_rng(211))
+
+    r1 = sched.add_robot()
+    r2 = sched.add_robot()
+    assert r1 is not None and r2 is not None
+
+    # R1 occupies the middle aisle (x=9.1) between T12-T14 and T15-T17.
+    r1.state = RobotState.DELIVERING_FOOD
+    r1.x, r1.y = 9.1, 5.0
+    r1.global_path = [Point2D(9.1, y) for y in (8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0)]
+
+    # R2 starts at the top of the same hall going to the bottom aisle (9.1, 1.0).
+    r2.state = RobotState.MOVING_TO_TABLE_ORDER
+    r2.x, r2.y = 9.1, 8.5
+    res = sched._plan_robot_to(r2, Point2D(9.1, 1.0))
+    assert res.success
+    # With traffic cost along x=9.1, R2 should divert to a parallel aisle (x < 7.0 or x > 11.0).
+    assert any(pt.x < 7.0 or pt.x > 11.0 for pt in res.path)

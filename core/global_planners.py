@@ -7,6 +7,8 @@ import math
 import time
 from dataclasses import dataclass
 
+import numpy as np
+
 from core.models import PlannerType, Point2D
 from core.occupancy_grid import CELL_FREE, GlobalOccupancyGrid
 
@@ -52,6 +54,7 @@ def _run_grid_search(
     algorithm: PlannerType,
     *,
     snap_goal_to_free: bool,
+    cost_map: np.ndarray | None = None,
 ) -> PlanResult:
     t0 = time.perf_counter()
 
@@ -168,7 +171,8 @@ def _run_grid_search(
             if closed[n_idx]:
                 continue
 
-            tentative_g = g_cur + step_cost
+            extra_cost = float(cost_map[nr, nc]) if cost_map is not None else 0.0
+            tentative_g = g_cur + step_cost + extra_cost
             if tentative_g < g_score[n_idx]:
                 g_score[n_idx] = tentative_g
                 parent[n_idx] = cur_idx
@@ -216,6 +220,7 @@ def plan_astar(
     goal: Point2D,
     *,
     snap_goal_to_free: bool = False,
+    cost_map: np.ndarray | None = None,
 ) -> PlanResult:
     """Plan an optimal 8-directional grid path using A* with Euclidean heuristic."""
     return _run_grid_search(
@@ -224,6 +229,7 @@ def plan_astar(
         goal,
         PlannerType.ASTAR,
         snap_goal_to_free=snap_goal_to_free,
+        cost_map=cost_map,
     )
 
 
@@ -233,6 +239,7 @@ def plan_dijkstra(
     goal: Point2D,
     *,
     snap_goal_to_free: bool = False,
+    cost_map: np.ndarray | None = None,
 ) -> PlanResult:
     """Plan an optimal 8-directional grid path using Dijkstra's algorithm."""
     return _run_grid_search(
@@ -241,6 +248,7 @@ def plan_dijkstra(
         goal,
         PlannerType.DIJKSTRA,
         snap_goal_to_free=snap_goal_to_free,
+        cost_map=cost_map,
     )
 
 
@@ -251,6 +259,7 @@ def plan_path(
     algorithm: PlannerType | str = PlannerType.ASTAR,
     *,
     snap_goal_to_free: bool = False,
+    cost_map: np.ndarray | None = None,
 ) -> PlanResult:
     """Dispatch global path planning to the requested algorithm."""
     resolved = _resolve_algorithm(algorithm)
@@ -260,4 +269,5 @@ def plan_path(
         goal,
         resolved,
         snap_goal_to_free=snap_goal_to_free,
+        cost_map=cost_map,
     )
