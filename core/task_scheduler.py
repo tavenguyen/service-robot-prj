@@ -10,7 +10,12 @@ from pathlib import Path
 import numpy as np
 
 from core.customer_flow import CustomerFlowManager
-from core.dwa_planner import DWAConfig, OmniDWAPlanner, get_robot_priority
+from core.dwa_planner import (
+    DWAConfig,
+    OmniDWAPlanner,
+    get_robot_priority,
+    robot_id_sort_key,
+)
 from core.global_planners import PlanResult, plan_path
 from core.lidar import Lidar2D
 from core.map_io import compute_parking_slots
@@ -713,7 +718,8 @@ class TaskScheduler:
                 continue
             other_prio = get_robot_priority(other.state)
             should_yield = (other_prio > my_prio) or (
-                other_prio == my_prio and other.id < robot.id
+                other_prio == my_prio
+                and robot_id_sort_key(other.id) < robot_id_sort_key(robot.id)
             )
             if should_yield and dist < best_dist:
                 best_dist = dist

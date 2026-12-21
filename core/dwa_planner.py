@@ -122,6 +122,14 @@ class DWAResult:
     has_admissible: bool
 
 
+def robot_id_sort_key(robot_id: str) -> tuple[int, str]:
+    """Return a natural numeric sort key for robot IDs so R2 sorts before R10."""
+    digits = "".join(ch for ch in robot_id if ch.isdigit())
+    if digits:
+        return (int(digits), robot_id)
+    return (0, robot_id)
+
+
 def get_robot_priority(state: RobotState) -> int:
     """Return dynamic right-of-way priority for a robot FSM state.
 
@@ -659,13 +667,6 @@ class OmniDWAPlanner:
             min_d = min(min_d, d_circ)
         return min_d
 
-    @staticmethod
-    def _robot_id_key(robot_id: str) -> tuple[int, str]:
-        digits = "".join(ch for ch in robot_id if ch.isdigit())
-        if digits:
-            return (int(digits), robot_id)
-        return (0, robot_id)
-
     def _detect_headon(
         self,
         robot: OmniRobot,
@@ -684,7 +685,7 @@ class OmniDWAPlanner:
 
         my_vx_w = robot.vx * fwd_x - robot.vy * fwd_y
         my_vy_w = robot.vx * fwd_y + robot.vy * fwd_x
-        my_key = self._robot_id_key(robot.id)
+        my_key = robot_id_sort_key(robot.id)
 
         headon_detected = False
         yielding = False
@@ -734,7 +735,7 @@ class OmniDWAPlanner:
             if other_prio > my_priority or (
                 other_prio == my_priority
                 and isinstance(other_id, str)
-                and my_key > self._robot_id_key(other_id)
+                and my_key > robot_id_sort_key(other_id)
             ):
                 yielding = True
 
