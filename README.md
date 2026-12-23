@@ -2,7 +2,7 @@
 
 Mô phỏng đội robot 3-DOF omnidirectional phục vụ nhà hàng (Python 3.10+, PyQt5, NumPy). Tách riêng thuật toán ở `core/` và giao diện ở `ui/`.
 
-Lý thuyết báo cáo: [docs/reference/report-theory-summary.md](docs/reference/report-theory-summary.md) | Tài liệu đầy đủ: [docs/README.md](docs/README.md)
+Tài liệu đầy đủ: [docs/README.md](docs/README.md)
 
 ## Ảnh chụp giao diện
 
@@ -16,13 +16,27 @@ Lý thuyết báo cáo: [docs/reference/report-theory-summary.md](docs/reference
 
 ## Cài đặt và chạy
 
-Dùng [`uv`](https://docs.astral.sh/uv/) (yêu cầu Python 3.10+):
+Cần Python 3.10+ và [`uv`](https://docs.astral.sh/uv/). Chưa có `uv` thì cài bằng lệnh sau:
+
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+Linux / macOS:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Cài thư viện và chạy:
 
 ```powershell
 uv sync
-uv run python map_editor.py                                  # vẽ bản đồ
-uv run python main_sim.py                                    # chạy default_map.json
-uv run python main_sim.py config/maps/vie_restaurant.json    # chạy bản đồ lớn
+uv run python map_editor.py
+uv run python main_sim.py
+uv run python main_sim.py config/maps/vie_restaurant.json
 ```
 
 ## Tạo bản đồ (`map_editor.py`)
