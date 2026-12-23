@@ -101,6 +101,7 @@ class Lidar2D:
         *,
         include_seated_people: bool = False,
         add_noise: bool = True,
+        precollected_dynamic_circles: np.ndarray | None = None,
     ) -> LidarScan:
         """Cast all LiDAR rays from pose (x, y, theta) and return a LidarScan."""
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(theta)):
@@ -139,14 +140,30 @@ class Lidar2D:
             if np.any(circ_mask):
                 static_circles = sc[circ_mask]
 
-        dynamic_circles = self._collect_dynamic_circles(
-            ox,
-            oy,
-            people=people,
-            other_robots=other_robots,
-            include_seated_people=include_seated_people,
-            max_range=r_max,
-        )
+        if precollected_dynamic_circles is not None:
+            dyn = np.asarray(precollected_dynamic_circles, dtype=np.float64)
+            if dyn.shape[0] > 0:
+                ddx = dyn[:, 0] - ox
+                ddy = dyn[:, 1] - oy
+                dist_sq = ddx * ddx + ddy * ddy
+                limit = r_max + dyn[:, 2]
+                dyn_mask = (dist_sq > 1e-12) & (dist_sq <= limit * limit)
+                dynamic_circles = (
+                    dyn[dyn_mask]
+                    if np.any(dyn_mask)
+                    else np.empty((0, 3), dtype=np.float64)
+                )
+            else:
+                dynamic_circles = np.empty((0, 3), dtype=np.float64)
+        else:
+            dynamic_circles = self._collect_dynamic_circles(
+                ox,
+                oy,
+                people=people,
+                other_robots=other_robots,
+                include_seated_people=include_seated_people,
+                max_range=r_max,
+            )
         if static_circles is not None and dynamic_circles.shape[0] > 0:
             all_circles = np.vstack((static_circles, dynamic_circles))
         elif static_circles is not None:
@@ -223,6 +240,8 @@ class Lidar2D:
         boxes: np.ndarray,
     ) -> np.ndarray:
         """Compute closest non-negative hit distance per ray against (M, 4) AABBs."""
+        if boxes.shape[0] == 0:
+            return np.full(dx.shape[0], np.inf, dtype=np.float64)
         tx_min, tx_max = cls._slab_bounds(ox, dx, boxes[:, 0], boxes[:, 2])
         ty_min, ty_max = cls._slab_bounds(oy, dy, boxes[:, 1], boxes[:, 3])
 

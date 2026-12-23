@@ -1150,7 +1150,7 @@ class TaskScheduler:
         best_score: tuple[bool, bool, float] = (True, True, math.inf)
         best_clean_len = math.inf
         clean_evaluated = 0
-        max_clean_evals = 4
+        max_clean_evals = 2
 
         base_cost_map = (
             self._build_base_traffic_cost_map() if self.enable_traffic_cost else None
@@ -1520,9 +1520,8 @@ class TaskScheduler:
         self._dispatch_idle_robots()
 
         for robot in self.robots:
-            other_robots = [r for r in self.robots if r.id != robot.id]
-
             if robot.is_manual:
+                other_robots = [r for r in self.robots if r.id != robot.id]
                 robot.update_perception(
                     self.lidar,
                     people=all_ppl,
@@ -1540,10 +1539,13 @@ class TaskScheduler:
                 continue
 
             should_move = self._step_robot_fsm(robot, dt)
-            needs_perception = (should_move and bool(robot.global_path)) or (
+            moving_with_path = should_move and bool(robot.global_path)
+            needs_perception = moving_with_path or (
                 debug_robot_id is None or robot.id == debug_robot_id
             )
+            other_robots: list[OmniRobot] | None = None
             if needs_perception:
+                other_robots = [r for r in self.robots if r.id != robot.id]
                 robot.update_perception(
                     self.lidar,
                     people=all_ppl,
@@ -1551,7 +1553,9 @@ class TaskScheduler:
                     add_noise=self.lidar_noise,
                 )
 
-            if should_move and robot.global_path:
+            if moving_with_path:
+                if other_robots is None:
+                    other_robots = [r for r in self.robots if r.id != robot.id]
                 if (
                     robot.state in (RobotState.IDLE_IN_PARKING, RobotState.WAITING_PICKUP_SLOT)
                     and robot.assigned_parking_slot is not None
@@ -1619,5 +1623,5 @@ class TaskScheduler:
                 vy_cmd,
                 omega_cmd,
                 dt,
-                dynamic_obstacles=other_robots,
+                dynamic_obstacles=other_robots if other_robots is not None else (),
             )

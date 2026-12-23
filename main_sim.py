@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QObject, Qt, QTimer
@@ -98,14 +99,16 @@ class MainSimWindow(QMainWindow):
             app.installEventFilter(self)
             self._app_filter_installed = True
 
+        self._sim_running: bool = False
         self.sim_timer = QTimer(self)
-        self.sim_timer.setInterval(SIM_TIMER_INTERVAL_MS)
+        self.sim_timer.setSingleShot(True)
         self.sim_timer.timeout.connect(self.step_once)
 
         self._refresh_fleet_profile(prompt_if_missing=self._interactive_prompts)
         self._sync_ui()
         if auto_start:
-            self.sim_timer.start()
+            self._sim_running = True
+            self.sim_timer.start(SIM_TIMER_INTERVAL_MS)
 
     # ------------------------------------------------------------------
     # Initialization helpers
@@ -273,6 +276,7 @@ class MainSimWindow(QMainWindow):
 
     def step_once(self) -> None:
         """Advance the simulation by one fixed step (SIM_DT) and refresh UI."""
+        t0 = time.perf_counter()
         manual_inputs: dict[str, ManualKeyInput] | None = None
         active_robot = self._active_robot()
         if active_robot is not None and active_robot.is_manual:
@@ -293,6 +297,9 @@ class MainSimWindow(QMainWindow):
             debug_robot_id=self._active_robot_id or "",
         )
         self._sync_ui()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if self._sim_running and not self.scheduler.is_paused:
+            self.sim_timer.start(max(1, int(SIM_TIMER_INTERVAL_MS - elapsed_ms)))
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         """Capture W/S/A/D/Q/E keys globally when active robot is in Manual mode."""
@@ -339,6 +346,7 @@ class MainSimWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Stop simulation timer and remove global event filter on close."""
+        self._sim_running = False
         self.sim_timer.stop()
         app = QApplication.instance()
         if app is not None and self._app_filter_installed:
@@ -472,6 +480,8 @@ class MainSimWindow(QMainWindow):
 
         if was_running:
             self.scheduler.resume()
+            if self._sim_running and not self.sim_timer.isActive():
+                self.sim_timer.start(SIM_TIMER_INTERVAL_MS)
         self._sync_ui()
 
     def _on_load_map_dialog(self) -> None:
@@ -533,12 +543,15 @@ class MainSimWindow(QMainWindow):
 
     def _on_start_requested(self) -> None:
         self.scheduler.resume()
+        self._sim_running = True
         if not self.sim_timer.isActive():
-            self.sim_timer.start()
+            self.sim_timer.start(SIM_TIMER_INTERVAL_MS)
         self._sync_ui()
 
     def _on_pause_requested(self) -> None:
         self.scheduler.pause()
+        self._sim_running = False
+        self.sim_timer.stop()
         self._sync_ui()
 
     def _on_reset_requested(self) -> None:
