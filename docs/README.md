@@ -13,6 +13,7 @@ Dành cho người muốn hiểu **tại sao** hệ thống được thiết k�
 ## 2. Reference (Tài liệu Tham chiếu Kỹ thuật)
 Dành cho việc tra cứu chính xác thông số, công thức, trạng thái và schema:
 * [Tham số & Công thức Toán học](reference/math-and-parameters.md) — Quy ước tọa độ, phương trình động học, thông số cảm biến, công thức DWA và Benchmark Metrics.
+* [Tóm tắt Kiến thức Nền tảng (Phục vụ Báo cáo)](reference/report-theory-summary.md) — Bản tổng hợp gọn hệ tọa độ, LiDAR, A*/Dijkstra, Omni-DWA, FSM, Social Force, chống data leakage và tối ưu hiệu năng.
 * [State Machine & Vòng đời Dữ liệu](reference/state-machine-and-api.md) — 9 trạng thái `OmniRobot` (kèm sơ đồ Mermaid) và vòng đời 6 trạng thái `DishOrder`.
 * [Chuẩn Dữ liệu JSON](reference/json-schemas.md) — Đặc tả `config/menu.json` (thực đơn 5 nhóm, 26 món Việt Nam) và `config/default_map.json`.
 * [Đặc tả Giao diện Người dùng](reference/ui-specification.md) — Đặc tả `map_editor.py`, `main_sim.py`, 6 lớp Debug và bảng điều khiển.
