@@ -230,6 +230,36 @@ def test_manual_mode_wasdqe_movement_and_restore(qapp: QApplication) -> None:
         window.close()
 
 
+def test_served_dishes_counter_updates_and_resets(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        panel = window.control_panel
+        assert panel.lbl_served_dishes.text() == "Đã phục vụ: 0 / 0 món"
+
+        table1 = window.scheduler.rmap.tables[0]
+        item = window.scheduler.menu_items[0]
+        created = window.scheduler.place_order(
+            table1.id, [item], spawn_customer_if_empty=False
+        )
+        order = created[0]
+        window._sync_ui()
+        assert panel.lbl_served_dishes.text() == "Đã phục vụ: 0 / 1 món"
+
+        # Simulate completion of delivery via scheduler counter
+        from core.models import DishStatus
+
+        order.status = DishStatus.DELIVERED
+        window.scheduler.delivered_count += 1
+        window._sync_ui()
+        assert panel.lbl_served_dishes.text() == "Đã phục vụ: 1 / 1 món"
+
+        panel.btn_reset.click()
+        assert window.scheduler.delivered_count == 0
+        assert panel.lbl_served_dishes.text() == "Đã phục vụ: 0 / 0 món"
+    finally:
+        window.close()
+
+
 def test_remove_robot_requeues_active_order(qapp: QApplication) -> None:
     window = _make_window()
     try:

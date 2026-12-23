@@ -49,6 +49,7 @@ class ControlPanel(QWidget):
         super().__init__(parent)
         self._syncing: bool = False
         self._last_orders_snapshot: list[tuple[int, str, str, str]] | None = None
+        self._last_served_counts: tuple[int, int] | None = None
         self._init_ui()
         self._connect_signals()
 
@@ -206,7 +207,10 @@ class ControlPanel(QWidget):
         layout.addLayout(sim_btn_row)
 
         self.lbl_sim_time = QLabel("Sim Time: 0.0s | Running", group)
+        self.lbl_served_dishes = QLabel("Đã phục vụ: 0 / 0 món", group)
+        self.lbl_served_dishes.setStyleSheet("QLabel { font-weight: bold; color: #2E7D32; }")
         layout.addWidget(self.lbl_sim_time)
+        layout.addWidget(self.lbl_served_dishes)
 
         return group
 
@@ -454,6 +458,13 @@ class ControlPanel(QWidget):
             self.btn_pause.setEnabled(not scheduler.is_paused)
             status_text = "Paused" if scheduler.is_paused else "Running"
             self.lbl_sim_time.setText(f"Sim Time: {scheduler.sim_time:.1f}s | {status_text}")
+
+            served_counts = (scheduler.delivered_count, len(scheduler.orders))
+            if served_counts != self._last_served_counts:
+                self._last_served_counts = served_counts
+                self.lbl_served_dishes.setText(
+                    f"Đã phục vụ: {served_counts[0]} / {served_counts[1]} món"
+                )
 
             return resolved_id
         finally:

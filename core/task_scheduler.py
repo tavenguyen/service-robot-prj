@@ -150,6 +150,7 @@ class TaskScheduler:
         self.reserved_slots: dict[int, str] = {}
         self.reserved_waypoints: dict[str, str] = {}
         self.orders: list[DishOrder] = []
+        self.delivered_count: int = 0
         self.ready_queue: deque[int] = deque()
         self.collected_orders: dict[str, list[DishOrder]] = {}
         self.table_order_robot: dict[int, str] = {}
@@ -976,6 +977,7 @@ class TaskScheduler:
     def reset(self) -> None:
         """Reset orders, people, timers, and return all robots to parking slots."""
         self.orders.clear()
+        self.delivered_count = 0
         self._orders_by_id.clear()
         self._active_orders.clear()
         self._synced_orders_len = 0
@@ -1158,14 +1160,11 @@ class TaskScheduler:
         if base_cost_map is not None:
             self._clear_cost_anchors(base_cost_map, target)
 
-        for candidate in ordered:
+        for idx, candidate in enumerate(ordered):
             if clean_evaluated >= max_clean_evals:
                 break
-            if (
-                not best_score[0]
-                and not best_score[1]
-                and candidate.position.distance_to(target) >= best_clean_len + 0.5
-            ):
+            cand_dist = candidate.position.distance_to(target)
+            if not best_score[0] and not best_score[1] and cand_dist >= best_clean_len + 0.5:
                 break
             aware_grid = self._planning_grid_for(candidate)
             if base_cost_map is not None:
@@ -1199,6 +1198,17 @@ class TaskScheduler:
                 best_plan = res
                 if not is_snapped and not is_stuck:
                     best_clean_len = res.path_length
+            # Stop early if the first clean candidate already has a near-direct path
+            # shorter than (or competitive with) the next candidate's straight-line bound.
+            if (
+                not is_snapped
+                and not is_stuck
+                and clean_evaluated == 1
+                and res.path_length <= 1.25 * cand_dist
+                and idx + 1 < len(ordered)
+                and res.path_length <= ordered[idx + 1].position.distance_to(target) + 0.5
+            ):
+                break
 
         if best_robot is not None:
             return best_robot, best_plan
@@ -1438,6 +1448,7 @@ class TaskScheduler:
                     if order.table_id == tid:
                         order.status = DishStatus.DELIVERED
                         order.assigned_robot_id = None
+                        self.delivered_count += 1
                     else:
                         remaining_tray.append(order)
                 robot.tray = remaining_tray

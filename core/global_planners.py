@@ -113,15 +113,15 @@ def _run_grid_search(
     use_astar = algorithm == PlannerType.ASTAR
     cell_free = CELL_FREE
     occ_flat = occ.tobytes() if occ.dtype == np.uint8 else occ.astype(np.uint8).tobytes()
-    cost_flat: list[float] | None = (
-        cost_map.astype(np.float64, copy=False).ravel(order="C").tolist()
+    has_cost = cost_map is not None
+    cost_flat: memoryview | None = (
+        memoryview(np.ascontiguousarray(cost_map, dtype=np.float32).ravel())
         if cost_map is not None
         else None
     )
 
     heappop = heapq.heappop
     heappush = heapq.heappush
-    hypot = math.hypot
 
     start_r, start_c = start_cell
     goal_r, goal_c = goal_cell
@@ -134,12 +134,19 @@ def _run_grid_search(
     parent = [-1] * total_cells
     closed = bytearray(total_cells)
 
-    g_score[start_idx] = 0.0
-    h0 = hypot(start_r - goal_r, start_c - goal_c) * res if use_astar else 0.0
-    open_heap: list[tuple[float, float, int]] = [(h0, h0, start_idx)]
-
     cardinal_cost = res
     diagonal_cost = math.sqrt(2.0) * res
+    octile_diff = diagonal_cost - 2.0 * cardinal_cost
+
+    g_score[start_idx] = 0.0
+    if use_astar:
+        dx0 = start_r - goal_r if start_r >= goal_r else goal_r - start_r
+        dy0 = start_c - goal_c if start_c >= goal_c else goal_c - start_c
+        h0 = cardinal_cost * (dx0 + dy0) + octile_diff * (dx0 if dx0 < dy0 else dy0)
+    else:
+        h0 = 0.0
+    open_heap: list[tuple[float, int]] = [(h0, start_idx)]
+
     # (dr, dc, 1D index offset, step_cost, corner_adj1_offset, corner_adj2_offset)
     directions = (
         (-1, 0, -cols, cardinal_cost, 0, 0),
@@ -156,7 +163,7 @@ def _run_grid_search(
     found = False
 
     while open_heap:
-        _, _, cur_idx = heappop(open_heap)
+        _, cur_idx = heappop(open_heap)
         if closed[cur_idx]:
             continue
         closed[cur_idx] = 1
@@ -187,16 +194,18 @@ def _run_grid_search(
                 continue
 
             tentative_g = g_cur + step_cost
-            if cost_flat is not None:
-                tentative_g += cost_flat[n_idx]
+            if has_cost:
+                tentative_g += cost_flat[n_idx]  # type: ignore[index]
             if tentative_g < g_score[n_idx]:
                 g_score[n_idx] = tentative_g
                 parent[n_idx] = cur_idx
                 if use_astar:
-                    h = hypot(nr - goal_r, nc - goal_c) * res
-                    heappush(open_heap, (tentative_g + h, h, n_idx))
+                    dx = nr - goal_r if nr >= goal_r else goal_r - nr
+                    dy = nc - goal_c if nc >= goal_c else goal_c - nc
+                    h = cardinal_cost * (dx + dy) + octile_diff * (dx if dx < dy else dy)
+                    heappush(open_heap, (tentative_g + h, n_idx))
                 else:
-                    heappush(open_heap, (tentative_g, 0.0, n_idx))
+                    heappush(open_heap, (tentative_g, n_idx))
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if not found:
@@ -211,14 +220,14 @@ def _run_grid_search(
             goal_snapped=goal_snapped,
         )
 
-    cells: list[tuple[int, int]] = []
+    path: list[Point2D] = []
+    half_res = 0.5 * res
     trace = goal_idx
     while trace != -1:
-        cells.append(divmod(trace, cols))
+        r, c = divmod(trace, cols)
+        path.append(Point2D((c + 0.5) * res, r * res + half_res))
         trace = parent[trace]
-    cells.reverse()
-
-    path = [grid.grid_to_world(r, c) for (r, c) in cells]
+    path.reverse()
     path_length = _compute_path_length(path)
 
     return PlanResult(
