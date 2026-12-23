@@ -9,12 +9,14 @@ from pathlib import Path
 
 import numpy as np
 
+from core.cooperative_belief import CooperativeReplanConfig, SharedBeliefMap
 from core.customer_flow import CustomerFlowManager
 from core.dwa_planner import (
     DWAConfig,
     OmniDWAPlanner,
     get_robot_priority,
     robot_id_sort_key,
+    select_lookahead_waypoint,
 )
 from core.global_planners import PlanResult, plan_path
 from core.lidar import Lidar2D
@@ -107,6 +109,8 @@ class TaskScheduler:
         dwa_planner: OmniDWAPlanner | None = None,
         lidar_noise: bool = True,
         enable_traffic_cost: bool = True,
+        enable_cooperative_replan: bool = False,
+        cooperative_replan_config: CooperativeReplanConfig | None = None,
         rng: np.random.Generator | None = None,
     ) -> None:
         self.rmap: RestaurantMap = rmap
@@ -124,6 +128,22 @@ class TaskScheduler:
         )
         self.lidar_noise: bool = bool(lidar_noise)
         self.enable_traffic_cost: bool = bool(enable_traffic_cost)
+        self.enable_cooperative_replan: bool = bool(enable_cooperative_replan)
+        self.cooperative_replan_config: CooperativeReplanConfig = (
+            cooperative_replan_config
+            if cooperative_replan_config is not None
+            else CooperativeReplanConfig()
+        )
+        self.belief_map: SharedBeliefMap | None = (
+            SharedBeliefMap(self.global_grid, self.cooperative_replan_config)
+            if self.enable_cooperative_replan
+            else None
+        )
+        self.shortcut_evals: int = 0
+        self.shortcut_switches: int = 0
+        self.shortcut_rejected_hysteresis: int = 0
+        self.shortcut_re_stuck_events: int = 0
+        self.shortcut_total_saved_m: float = 0.0
 
         if menu_items is None:
             self.menu_items: list[MenuItem] = (
@@ -997,6 +1017,13 @@ class TaskScheduler:
         self.reserved_slots.clear()
         self.reserved_waypoints.clear()
         self._cached_parking_plan.clear()
+        if self.belief_map is not None:
+            self.belief_map.reset()
+        self.shortcut_evals = 0
+        self.shortcut_switches = 0
+        self.shortcut_rejected_hysteresis = 0
+        self.shortcut_re_stuck_events = 0
+        self.shortcut_total_saved_m = 0.0
 
         for robot in self.robots:
             slot = self._allocate_parking_slot(robot.id)
@@ -1023,6 +1050,8 @@ class TaskScheduler:
             robot.assigned_pickup_id = None
             robot.service_timer = 0.0
             robot.waypoint_blocked_timer = 0.0
+            robot.reset_stuck_state()
+            robot.clear_detour_state()
             robot.local_grid.center_x = robot.x
             robot.local_grid.center_y = robot.y
             robot.local_grid.clear()
@@ -1348,6 +1377,7 @@ class TaskScheduler:
                 robot.state = RobotState.TAKING_ORDER
                 robot.service_timer = SERVICE_COUNTDOWN_SECONDS
                 robot.global_path.clear()
+                robot.clear_detour_state()
                 return False
             if not robot.global_path:
                 self._plan_robot_to(robot, table.service_waypoint)
@@ -1399,6 +1429,7 @@ class TaskScheduler:
 
                 self._release_pickup_waypoint(robot.id)
                 robot.assigned_pickup_id = None
+                robot.clear_detour_state()
 
                 if robot.tray:
                     ordered_tables = order_tables_nearest_neighbor(
@@ -1434,6 +1465,7 @@ class TaskScheduler:
                 robot.state = RobotState.SERVING_FOOD
                 robot.service_timer = SERVICE_COUNTDOWN_SECONDS
                 robot.global_path.clear()
+                robot.clear_detour_state()
                 return False
             if not robot.global_path:
                 self._plan_robot_to(robot, table.service_waypoint)
@@ -1473,6 +1505,139 @@ class TaskScheduler:
                     self._send_robot_to_parking(robot)
             return False
 
+        return False
+
+    def _remaining_path_length(self, robot: OmniRobot) -> float:
+        """Compute remaining arc length from the robot's nearest point on global_path to goal."""
+        path = robot.global_path
+        if not path:
+            return 0.0
+        closest_idx = 0
+        best_dist = math.inf
+        rx, ry = robot.x, robot.y
+        for idx, pt in enumerate(path):
+            d = math.hypot(pt.x - rx, pt.y - ry)
+            if d < best_dist:
+                best_dist = d
+                closest_idx = idx
+        total = best_dist
+        for idx in range(closest_idx + 1, len(path)):
+            total += path[idx - 1].distance_to(path[idx])
+        return total
+
+    def _current_task_target(self, robot: OmniRobot) -> Point2D | None:
+        if robot.state in (RobotState.MOVING_TO_TABLE_ORDER, RobotState.DELIVERING_FOOD):
+            if robot.target_table_id is None:
+                return None
+            table = self._tables_by_id.get(robot.target_table_id)
+            return table.service_waypoint if table is not None else None
+        if robot.state == RobotState.AT_PICKUP_COUNTER:
+            if robot.assigned_pickup_id is None:
+                return None
+            wp = self._pickups_by_id.get(robot.assigned_pickup_id)
+            return Point2D(wp.x, wp.y) if wp is not None else None
+        return None
+
+    def _estimate_blocked_point(
+        self,
+        robot: OmniRobot,
+        other_robots: Sequence[OmniRobot],
+    ) -> Point2D:
+        """Estimate the world point ahead of the robot that caused a stuck event."""
+        nearest_other: OmniRobot | None = None
+        best_d = 1.25
+        for other in other_robots:
+            d = math.hypot(other.x - robot.x, other.y - robot.y)
+            if 1e-6 < d < best_d:
+                best_d = d
+                nearest_other = other
+        if nearest_other is not None:
+            return Point2D(nearest_other.x, nearest_other.y)
+
+        lh = select_lookahead_waypoint(robot.x, robot.y, robot.global_path, 0.75)
+        if lh is not None:
+            dx = lh.x - robot.x
+            dy = lh.y - robot.y
+            norm = math.hypot(dx, dy)
+            if norm > 1e-6:
+                step = min(0.75, norm)
+                return Point2D(robot.x + dx / norm * step, robot.y + dy / norm * step)
+        return Point2D(robot.x + 0.6 * math.cos(robot.theta), robot.y + 0.6 * math.sin(robot.theta))
+
+    def _try_cooperative_shortcut(self, robot: OmniRobot) -> bool:
+        """Re-evaluate a detour when shared belief reports the blocked zone is freshly clear."""
+        belief = self.belief_map
+        if belief is None or not robot.detour_blocked_points:
+            return False
+        cfg = self.cooperative_replan_config
+        if robot.shortcut_switch_count >= cfg.max_switches_per_task:
+            return False
+        if (self.sim_time - robot.last_shortcut_eval_time) < cfg.eval_cooldown_s:
+            return False
+        target = self._current_task_target(robot)
+        if target is None:
+            return False
+        rem_len = self._remaining_path_length(robot)
+        direct_dist = robot.position.distance_to(target)
+        if rem_len < cfg.min_detour_ratio * max(direct_dist, 1e-6):
+            return False
+        if (rem_len - direct_dist) < cfg.min_detour_excess_m:
+            return False
+
+        is_fresh, staleness_ratio = belief.has_fresh_clearance(
+            robot.detour_blocked_points,
+            self.sim_time,
+            exclude_observer_id=robot.id,
+        )
+        if not is_fresh:
+            return False
+
+        robot.last_shortcut_eval_time = self.sim_time
+        self.shortcut_evals += 1
+
+        aware_grid = self._planning_grid_for(robot, include_people=True)
+        cost_map = (
+            self._build_traffic_cost_map(robot, target) if self.enable_traffic_cost else None
+        )
+        cand = plan_path(
+            aware_grid,
+            robot.position,
+            target,
+            robot.planner_type,
+            snap_goal_to_free=True,
+            cost_map=cost_map,
+        )
+        if not cand.success or not cand.path:
+            self.shortcut_rejected_hysteresis += 1
+            return False
+
+        cur_lh = select_lookahead_waypoint(robot.x, robot.y, robot.global_path, 0.9)
+        cand_lh = select_lookahead_waypoint(robot.x, robot.y, cand.path, 0.9)
+        heading_cos = 1.0
+        if cur_lh is not None and cand_lh is not None:
+            cx, cy = cur_lh.x - robot.x, cur_lh.y - robot.y
+            nx, ny = cand_lh.x - robot.x, cand_lh.y - robot.y
+            cn, nn = math.hypot(cx, cy), math.hypot(nx, ny)
+            if cn > 1e-6 and nn > 1e-6:
+                heading_cos = max(-1.0, min(1.0, (cx * nx + cy * ny) / (cn * nn)))
+
+        turn_penalty = cfg.heading_turn_penalty_m * 0.5 * (1.0 - heading_cos)
+        risk_penalty = cfg.staleness_risk_penalty_m * staleness_ratio
+        c_keep = rem_len
+        c_switch = cand.path_length + cfg.switch_penalty_m + turn_penalty + risk_penalty
+        net_saving = c_keep - c_switch
+        raw_saving = c_keep - cand.path_length
+        if net_saving >= cfg.min_saving_m and raw_saving >= cfg.min_saving_ratio * c_keep:
+            self._apply_plan_result(robot, cand)
+            robot.shortcut_switch_count += 1
+            robot.last_shortcut_switch_time = self.sim_time
+            robot.shortcut_re_stuck_counted = False
+            robot.detour_blocked_points.clear()
+            self.shortcut_switches += 1
+            self.shortcut_total_saved_m += max(0.0, raw_saving)
+            return True
+
+        self.shortcut_rejected_hysteresis += 1
         return False
 
     def step(
@@ -1529,6 +1694,7 @@ class TaskScheduler:
 
         self._promote_waiting_robots()
         self._dispatch_idle_robots()
+        shortcut_evals_this_step = 0
 
         for robot in self.robots:
             if robot.is_manual:
@@ -1539,6 +1705,16 @@ class TaskScheduler:
                     other_robots=other_robots,
                     add_noise=self.lidar_noise,
                 )
+                if self.belief_map is not None:
+                    if robot.last_scan is not None:
+                        self.belief_map.update_from_scan(robot.last_scan, self.sim_time, robot.id)
+                    self.belief_map.update_from_traversal(
+                        robot.x,
+                        robot.y,
+                        math.hypot(robot.vx, robot.vy),
+                        self.sim_time,
+                        robot.id,
+                    )
                 robot.reset_stuck_state()
                 robot.dwa_trajectories = []
                 if manual_inputs is not None and robot.id in manual_inputs:
@@ -1563,6 +1739,16 @@ class TaskScheduler:
                     other_robots=other_robots,
                     add_noise=self.lidar_noise,
                 )
+                if self.belief_map is not None:
+                    if robot.last_scan is not None:
+                        self.belief_map.update_from_scan(robot.last_scan, self.sim_time, robot.id)
+                    self.belief_map.update_from_traversal(
+                        robot.x,
+                        robot.y,
+                        math.hypot(robot.vx, robot.vy),
+                        self.sim_time,
+                        robot.id,
+                    )
 
             if moving_with_path:
                 if other_robots is None:
@@ -1598,9 +1784,33 @@ class TaskScheduler:
                         and not near_target_wp
                         and self._update_stuck_detector(robot, dt)
                     ):
+                        if self.belief_map is not None:
+                            blk_pt = self._estimate_blocked_point(robot, other_robots)
+                            self.belief_map.record_blocked_zone(
+                                blk_pt.x, blk_pt.y, self.sim_time, robot.id
+                            )
+                            robot.detour_blocked_points = [blk_pt]
+                            if (
+                                not robot.shortcut_re_stuck_counted
+                                and (self.sim_time - robot.last_shortcut_switch_time)
+                                <= self.cooperative_replan_config.re_stuck_monitor_s
+                            ):
+                                self.shortcut_re_stuck_events += 1
+                                robot.shortcut_re_stuck_counted = True
                         self._replan_for_current_state(robot)
                         if robot.stuck_replan_count >= STUCK_MAX_REPLANS_BEFORE_RECOVERY:
                             robot.recovery_timer = STUCK_RECOVERY_DURATION
+                    elif (
+                        self.belief_map is not None
+                        and not near_target_wp
+                        and robot.detour_blocked_points
+                        and shortcut_evals_this_step
+                        < self.cooperative_replan_config.max_evals_per_step
+                    ):
+                        prev_evals = self.shortcut_evals
+                        self._try_cooperative_shortcut(robot)
+                        if self.shortcut_evals > prev_evals:
+                            shortcut_evals_this_step += 1
 
                     if robot.recovery_timer > 0.0:
                         robot.dwa_trajectories = []

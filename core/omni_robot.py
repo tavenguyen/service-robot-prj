@@ -489,6 +489,11 @@ class OmniRobot:
     stuck_anchor_y: float | None = None
     stuck_replan_count: int = 0
     recovery_timer: float = 0.0
+    detour_blocked_points: list[Point2D] = field(default_factory=list)
+    last_shortcut_eval_time: float = -1e9
+    shortcut_switch_count: int = 0
+    last_shortcut_switch_time: float = -1e9
+    shortcut_re_stuck_counted: bool = False
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.id, "OmniRobot.id")
@@ -547,6 +552,14 @@ class OmniRobot:
         self.stuck_anchor_y = None
         self.stuck_replan_count = 0
         self.recovery_timer = 0.0
+
+    def clear_detour_state(self) -> None:
+        """Clear cooperative detour tracking state when starting or finishing a task."""
+        self.detour_blocked_points.clear()
+        self.last_shortcut_eval_time = -1e9
+        self.shortcut_switch_count = 0
+        self.last_shortcut_switch_time = -1e9
+        self.shortcut_re_stuck_counted = False
 
     def enter_manual_mode(self) -> None:
         """Enter MANUAL_OVERRIDE mode, preserving the previous FSM state."""

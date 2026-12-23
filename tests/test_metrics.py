@@ -66,7 +66,7 @@ def test_run_benchmark_collects_realistic_kpis(tmp_path: Path) -> None:
     summary = aggregate_by_config([res])
     assert len(summary) == 1
     md = format_markdown_table(summary)
-    assert "A*, TC=ON, R=4, normal" in md
+    assert "A*, TC=ON, CR=OFF, R=4, normal" in md
 
     csv_path = tmp_path / "out.csv"
     json_path = tmp_path / "out.json"

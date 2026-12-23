@@ -97,6 +97,7 @@ class BenchmarkConfig:
     order_interval_s: float | None = None
     planner: PlannerType = PlannerType.ASTAR
     enable_traffic_cost: bool = True
+    enable_cooperative_replan: bool = False
     lidar_noise: bool = True
     seed: int = 1
 
@@ -153,6 +154,12 @@ class BenchmarkResult:
     avg_visited_nodes: float
     avg_step_ms: float
     p95_step_ms: float
+    enable_cooperative_replan: bool = False
+    shortcut_evals: int = 0
+    shortcut_switches: int = 0
+    shortcut_rejected_hysteresis: int = 0
+    shortcut_re_stuck_events: int = 0
+    shortcut_total_saved_m: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -405,6 +412,7 @@ def run_benchmark(
         resolved_menu,
         lidar_noise=config.lidar_noise,
         enable_traffic_cost=config.enable_traffic_cost,
+        enable_cooperative_replan=config.enable_cooperative_replan,
         rng=np.random.default_rng(config.seed),
     )
     target_robots = min(int(config.n_robots), sched.n_max)
@@ -507,6 +515,7 @@ def run_benchmark(
         scenario=config.scenario,
         planner=config.planner.value,
         enable_traffic_cost=config.enable_traffic_cost,
+        enable_cooperative_replan=config.enable_cooperative_replan,
         lidar_noise=config.lidar_noise,
         parking_spacing_m=PARKING_SLOT_SPACING,
         n_robots=len(sched.robots),
@@ -543,21 +552,35 @@ def run_benchmark(
         avg_visited_nodes=round(_mean(tracker.visited_nodes_samples), 1),
         avg_step_ms=round(_mean(tracker.step_times_ms), 2),
         p95_step_ms=round(_percentile(tracker.step_times_ms, 95.0), 2),
+        shortcut_evals=sched.shortcut_evals,
+        shortcut_switches=sched.shortcut_switches,
+        shortcut_rejected_hysteresis=sched.shortcut_rejected_hysteresis,
+        shortcut_re_stuck_events=sched.shortcut_re_stuck_events,
+        shortcut_total_saved_m=round(sched.shortcut_total_saved_m, 2),
     )
 
 
 def aggregate_by_config(results: Sequence[BenchmarkResult]) -> list[dict[str, Any]]:
-    """Average KPIs across seeds for each (planner, enable_traffic_cost, n_robots, scenario)."""
-    grouped: dict[tuple[str, bool, int, str], list[BenchmarkResult]] = defaultdict(list)
+    """Average KPIs across seeds for each (planner, TC, CR, n_robots, scenario)."""
+    grouped: dict[tuple[str, bool, bool, int, str], list[BenchmarkResult]] = defaultdict(list)
     for res in results:
-        key = (res.planner, res.enable_traffic_cost, res.n_robots, res.scenario)
+        key = (
+            res.planner,
+            res.enable_traffic_cost,
+            res.enable_cooperative_replan,
+            res.n_robots,
+            res.scenario,
+        )
         grouped[key].append(res)
 
     summary_rows: list[dict[str, Any]] = []
-    for (planner, tc, n_robots, scenario), items in grouped.items():
+    for (planner, tc, cr, n_robots, scenario), items in grouped.items():
         summary_rows.append(
             {
-                "config": f"{planner}, TC={'ON' if tc else 'OFF'}, R={n_robots}, {scenario}",
+                "config": (
+                    f"{planner}, TC={'ON' if tc else 'OFF'}, "
+                    f"CR={'ON' if cr else 'OFF'}, R={n_robots}, {scenario}"
+                ),
                 "seeds": len(items),
                 "delivered": round(_mean([r.orders_delivered for r in items]), 1),
                 "uncompleted": round(_mean([r.uncompleted_orders_after_drain for r in items]), 1),
@@ -573,6 +596,9 @@ def aggregate_by_config(results: Sequence[BenchmarkResult]) -> list[dict[str, An
                 "plan_ms": round(_mean([r.avg_plan_time_ms for r in items]), 2),
                 "nodes": round(_mean([r.avg_visited_nodes for r in items]), 0),
                 "step_ms": round(_mean([r.avg_step_ms for r in items]), 2),
+                "sw": round(_mean([r.shortcut_switches for r in items]), 1),
+                "saved_m": round(_mean([r.shortcut_total_saved_m for r in items]), 2),
+                "re_stk": round(_mean([r.shortcut_re_stuck_events for r in items]), 1),
             }
         )
     return summary_rows

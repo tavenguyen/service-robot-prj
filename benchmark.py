@@ -106,6 +106,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable soft traffic cost map (ignored if --compare-traffic-cost is set)",
     )
     parser.add_argument(
+        "--compare-cooperative-replan",
+        action="store_true",
+        help="Run both cooperative-replan OFF and ON for each planner/fleet size",
+    )
+    parser.add_argument(
+        "--cooperative-replan",
+        action="store_true",
+        help="Enable cooperative shared-belief detour replanning (ignored if --compare-cooperative-replan is set)",
+    )
+    parser.add_argument(
         "--no-lidar-noise",
         action="store_true",
         help="Disable realistic LiDAR Gaussian noise",
@@ -207,36 +217,48 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         tc_modes = [True]
 
+    if args.compare_cooperative_replan:
+        cr_modes = [False, True]
+    elif args.cooperative_replan:
+        cr_modes = [True]
+    else:
+        cr_modes = [False]
+
     robot_counts = args.robots if args.robots is not None else [10]
     results: list[BenchmarkResult] = []
     for n_robots in robot_counts:
         for planner in args.planners:
             for tc in tc_modes:
-                for seed in args.seeds:
-                    cfg = BenchmarkConfig(
-                        map_path=args.map,
-                        menu_path=args.menu,
-                        scenario=args.scenario,
-                        n_robots=n_robots,
-                        roaming_people=args.roaming,
-                        duration_s=args.duration,
-                        drain_s=args.drain,
-                        order_interval_s=args.interval,
-                        planner=planner,
-                        enable_traffic_cost=tc,
-                        lidar_noise=not args.no_lidar_noise,
-                        seed=seed,
-                    )
-                    res = run_benchmark(cfg)
-                    results.append(res)
-                    print(
-                        f"[done] {res.planner} TC={'ON' if tc else 'OFF'} "
-                        f"R={res.n_robots} seed={seed}: "
-                        f"delivered={res.orders_delivered}/{res.orders_created} "
-                        f"tables={res.tables_served} avg_wait={res.avg_table_wait_s}s "
-                        f"stuck={res.stuck_events} coll_rr={res.collision_robot_robot} "
-                        f"step={res.avg_step_ms}ms (wall={res.wall_time_s}s)"
-                    )
+                for cr in cr_modes:
+                    for seed in args.seeds:
+                        cfg = BenchmarkConfig(
+                            map_path=args.map,
+                            menu_path=args.menu,
+                            scenario=args.scenario,
+                            n_robots=n_robots,
+                            roaming_people=args.roaming,
+                            duration_s=args.duration,
+                            drain_s=args.drain,
+                            order_interval_s=args.interval,
+                            planner=planner,
+                            enable_traffic_cost=tc,
+                            enable_cooperative_replan=cr,
+                            lidar_noise=not args.no_lidar_noise,
+                            seed=seed,
+                        )
+                        res = run_benchmark(cfg)
+                        results.append(res)
+                        print(
+                            f"[done] {res.planner} TC={'ON' if tc else 'OFF'} "
+                            f"CR={'ON' if cr else 'OFF'} "
+                            f"R={res.n_robots} seed={seed}: "
+                            f"delivered={res.orders_delivered}/{res.orders_created} "
+                            f"tables={res.tables_served} avg_wait={res.avg_table_wait_s}s "
+                            f"dist={res.distance_per_order_m}m "
+                            f"stuck={res.stuck_events} sw={res.shortcut_switches} "
+                            f"coll_rr={res.collision_robot_robot} "
+                            f"step={res.avg_step_ms}ms (wall={res.wall_time_s}s)"
+                        )
 
     print("\n### Benchmark Summary\n")
     print(format_markdown_table(aggregate_by_config(results)))

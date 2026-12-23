@@ -71,6 +71,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Drain phase duration in sim seconds (default: 100)",
     )
     parser.add_argument(
+        "--cooperative-replan",
+        action="store_true",
+        help="Enable cooperative shared-belief detour replanning during diagnosis",
+    )
+    parser.add_argument(
         "--holdout-suite",
         action="store_true",
         help="Run the fixed held-out validation suite (unseen seeds/scenarios)",
@@ -138,6 +143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     drain_s=args.drain,
                     planner=planner,
                     enable_traffic_cost=True,
+                    enable_cooperative_replan=args.cooperative_replan,
                     lidar_noise=True,
                     seed=seed,
                 )
@@ -167,6 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             drain_s=args.drain,
             planner=planner,
             enable_traffic_cost=True,
+            enable_cooperative_replan=args.cooperative_replan,
             lidar_noise=True,
             seed=seed,
         )

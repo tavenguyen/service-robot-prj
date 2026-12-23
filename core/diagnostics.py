@@ -239,6 +239,9 @@ class SpatialDiagnosis:
     top_hotspots: tuple[HotspotCell, ...]
     heatmap_counts: list[list[int]]
     cell_size_m: float
+    distance_per_order_m: float = 0.0
+    avg_step_ms: float = 0.0
+    cooperative_replan: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -338,13 +341,17 @@ def run_spatial_diagnosis(
         max_dishes=preset.max_dishes,
     )
 
+    import time
+
     sched = TaskScheduler(
         rmap,
         menu_items,
         lidar_noise=config.lidar_noise,
         enable_traffic_cost=config.enable_traffic_cost,
+        enable_cooperative_replan=config.enable_cooperative_replan,
         rng=np.random.default_rng(config.seed),
     )
+    step_times_ms: list[float] = []
     for _ in range(min(int(config.n_robots), sched.n_max)):
         sched.add_robot(config.planner)
     if roaming_count > 0:
@@ -390,7 +397,9 @@ def run_spatial_diagnosis(
                 if items:
                     sched.pending_table_orders[tid] = items
 
+        step_t0 = time.perf_counter()
         sched.step(SIM_DT, debug_robot_id="")
+        step_times_ms.append((time.perf_counter() - step_t0) * 1000.0)
 
         # Track order stage transitions
         now = sched.sim_time
@@ -478,6 +487,17 @@ def run_spatial_diagnosis(
 
     orders_created = len(sched.orders)
     orders_delivered = sum(1 for o in sched.orders if o.status == DishStatus.DELIVERED)
+    total_dist = sum(r.total_distance for r in sched.robots)
+    dist_per_order = round(total_dist / orders_delivered, 2) if orders_delivered > 0 else 0.0
+    avg_step = round(sum(step_times_ms) / len(step_times_ms), 2) if step_times_ms else 0.0
+    coop_stats = {
+        "enabled": config.enable_cooperative_replan,
+        "evals": sched.shortcut_evals,
+        "switches": sched.shortcut_switches,
+        "rejected": sched.shortcut_rejected_hysteresis,
+        "re_stuck": sched.shortcut_re_stuck_events,
+        "saved_m": round(sched.shortcut_total_saved_m, 2),
+    }
     return SpatialDiagnosis(
         map_name=Path(config.map_path).name,
         scenario=config.scenario,
@@ -493,6 +513,9 @@ def run_spatial_diagnosis(
         top_hotspots=tuple(hotspots[:8]),
         heatmap_counts=heatmap.tolist(),
         cell_size_m=cell_size_m,
+        distance_per_order_m=dist_per_order,
+        avg_step_ms=avg_step,
+        cooperative_replan=coop_stats,
     )
 
 
@@ -544,6 +567,20 @@ def aggregate_spatial_diagnoses(items: Sequence[SpatialDiagnosis]) -> dict[str, 
 
     avg_created = sum(d.orders_created for d in items) / n
     avg_delivered = sum(d.orders_delivered for d in items) / n
+    coop_items = [d.cooperative_replan for d in items if d.cooperative_replan is not None]
+    coop_summary: dict[str, Any] | None = None
+    if coop_items:
+        total_sw = sum(int(c["switches"]) for c in coop_items)
+        total_re = sum(int(c["re_stuck"]) for c in coop_items)
+        coop_summary = {
+            "enabled": bool(coop_items[0]["enabled"]),
+            "evals_total": sum(int(c["evals"]) for c in coop_items),
+            "switches_total": total_sw,
+            "rejected_total": sum(int(c["rejected"]) for c in coop_items),
+            "re_stuck_total": total_re,
+            "re_stuck_rate": round(total_re / total_sw, 3) if total_sw > 0 else 0.0,
+            "saved_m_total": round(sum(float(c["saved_m"]) for c in coop_items), 2),
+        }
     return {
         "map_name": items[0].map_name,
         "scenario": items[0].scenario,
@@ -554,12 +591,15 @@ def aggregate_spatial_diagnoses(items: Sequence[SpatialDiagnosis]) -> dict[str, 
         "avg_orders_created": round(avg_created, 2),
         "avg_uncompleted": round(sum(d.uncompleted_orders for d in items) / n, 2),
         "avg_stuck": round(sum(d.stuck_events for d in items) / n, 2),
+        "avg_dist_per_order": round(sum(d.distance_per_order_m for d in items) / n, 2),
+        "avg_step_ms": round(sum(d.avg_step_ms for d in items) / n, 2),
         "total_collisions": sum(d.collisions for d in items),
         "root_causes_total": dict(total_roots),
         "root_causes_pct": root_pct,
         "wait_breakdown_s": avg_breakdown,
         "top_hotspots": top_hotspots,
         "heatmap_counts": heat_sum.tolist(),
+        "cooperative_replan": coop_summary,
     }
 
 
@@ -635,6 +675,18 @@ def format_diagnosis_markdown(summary: dict[str, Any]) -> str:
             "```",
         ]
     )
+    coop = summary.get("cooperative_replan")
+    if isinstance(coop, dict) and coop.get("enabled"):
+        lines.extend(
+            [
+                "",
+                "### 5. Chỉ số Cooperative Replan",
+                f"- **Evals:** `{coop['evals_total']}` | **Switches:** `{coop['switches_total']}` "
+                f"| **Rejected (hysteresis):** `{coop['rejected_total']}` "
+                f"| **Re-stuck:** `{coop['re_stuck_total']}` (`{coop['re_stuck_rate'] * 100:.1f}%`) "
+                f"| **Quãng đường tiết kiệm (ước lượng):** `{coop['saved_m_total']:.2f} m`",
+            ]
+        )
     return "\n".join(lines)
 
 
