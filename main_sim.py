@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QObject, Qt, QTimer
-from PyQt5.QtGui import QCloseEvent, QKeyEvent, QKeySequence
+from PyQt5.QtGui import QCloseEvent, QKeyEvent, QKeySequence, QShowEvent
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
@@ -76,6 +76,7 @@ class MainSimWindow(QMainWindow):
         self._cursor_world: tuple[float, float] = (0.0, 0.0)
         self._pressed_keys: set[int] = set()
         self._app_filter_installed: bool = False
+        self._initial_fit_done: bool = False
 
         self.scheduler = TaskScheduler(rmap, menu_items)
         self._init_default_robots()
@@ -148,6 +149,10 @@ class MainSimWindow(QMainWindow):
         self.action_zoom_out = QAction("Zoom Out", self)
         self.action_zoom_out.triggered.connect(self.canvas.zoom_out)
 
+        self.action_fit_map = QAction("Fit Map to View", self)
+        self.action_fit_map.setShortcut(QKeySequence("Ctrl+0"))
+        self.action_fit_map.triggered.connect(self.fit_map_to_view)
+
         self.action_reset_zoom = QAction("Reset Zoom (50 px/m)", self)
         self.action_reset_zoom.triggered.connect(self.canvas.reset_zoom)
 
@@ -164,6 +169,7 @@ class MainSimWindow(QMainWindow):
         view_menu = menu_bar.addMenu("View")
         view_menu.addAction(self.action_zoom_in)
         view_menu.addAction(self.action_zoom_out)
+        view_menu.addAction(self.action_fit_map)
         view_menu.addAction(self.action_reset_zoom)
 
         tools_menu = menu_bar.addMenu("Tools")
@@ -318,6 +324,19 @@ class MainSimWindow(QMainWindow):
 
         return super().eventFilter(obj, event)
 
+    def fit_map_to_view(self) -> None:
+        """Scale canvas so the entire map fits inside the scroll viewport."""
+        vp = self.scroll_area.viewport()
+        if vp.width() > 50 and vp.height() > 50:
+            self.canvas.fit_to_viewport(vp.width(), vp.height())
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """Auto-fit the map on first show once viewport geometry is finalized."""
+        super().showEvent(event)
+        if not self._initial_fit_done:
+            self._initial_fit_done = True
+            QTimer.singleShot(0, self.fit_map_to_view)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Stop simulation timer and remove global event filter on close."""
         self.sim_timer.stop()
@@ -374,6 +393,7 @@ class MainSimWindow(QMainWindow):
             self.scheduler.robots[0].id if self.scheduler.robots else None
         )
         self.canvas.set_scheduler(self.scheduler)
+        self.fit_map_to_view()
         self._refresh_fleet_profile(prompt_if_missing=self._interactive_prompts)
         self._sync_ui()
         return True

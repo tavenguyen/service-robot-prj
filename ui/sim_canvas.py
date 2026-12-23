@@ -100,7 +100,7 @@ def _draw_arrow(
 class SimCanvas(QWidget):
     """Interactive 2D real-time simulation canvas in the Robotics World Frame."""
 
-    MIN_SCALE: float = 25.0
+    MIN_SCALE: float = 15.0
     MAX_SCALE: float = 80.0
     DEFAULT_SCALE: float = 50.0
 
@@ -199,6 +199,16 @@ class SimCanvas(QWidget):
     def reset_zoom(self) -> None:
         """Reset canvas zoom to DEFAULT_SCALE."""
         self.set_scale(self.DEFAULT_SCALE)
+
+    def fit_to_viewport(self, viewport_w: int, viewport_h: int, padding: int = 8) -> float:
+        """Compute and apply the largest scale that fits the whole map inside viewport."""
+        avail_w = max(1.0, float(viewport_w - padding) - 2.0 * self._transform.margin_x)
+        avail_h = max(1.0, float(viewport_h - padding) - 2.0 * self._transform.margin_y)
+        map_w = max(1e-3, self._transform.map_width)
+        map_h = max(1e-3, self._transform.map_height)
+        target = min(avail_w / map_w, avail_h / map_h, self.DEFAULT_SCALE)
+        self.set_scale(target)
+        return self._transform.scale
 
     # ------------------------------------------------------------------
     # Internal helpers

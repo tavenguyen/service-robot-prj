@@ -5,8 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QColor, QKeySequence
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QColor, QKeySequence, QShowEvent
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
@@ -49,7 +49,6 @@ from core.models import (
     RestaurantMap,
 )
 from ui.map_editor_canvas import (
-    DEFAULT_SCALE,
     EditorTool,
     MapEditorCanvas,
     SelectionRef,
@@ -74,6 +73,7 @@ class MapEditorWindow(QMainWindow):
         self._updating_inspector: bool = False
         self._current_tool: EditorTool = EditorTool.SELECT
         self._last_audit: MapAuditReport | None = None
+        self._initial_fit_done: bool = False
 
         self.canvas = MapEditorCanvas(self._rmap, self)
 
@@ -192,8 +192,8 @@ class MapEditorWindow(QMainWindow):
         self.chk_reachability.toggled.connect(self.canvas.set_show_reachability)
         toolbar.addWidget(self.chk_reachability)
 
-        self.btn_zoom_reset = QPushButton("Zoom Reset", self)
-        self.btn_zoom_reset.clicked.connect(lambda: self.canvas.set_scale(DEFAULT_SCALE))
+        self.btn_zoom_reset = QPushButton("Fit View", self)
+        self.btn_zoom_reset.clicked.connect(self.fit_map_to_view)
         toolbar.addWidget(self.btn_zoom_reset)
 
     def _init_central_layout(self) -> None:
@@ -216,7 +216,7 @@ class MapEditorWindow(QMainWindow):
 
     def _build_left_panel(self) -> QWidget:
         panel = QWidget(self)
-        panel.setFixedWidth(230)
+        panel.setFixedWidth(210)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(8)
@@ -301,8 +301,14 @@ class MapEditorWindow(QMainWindow):
         return panel
 
     def _build_right_panel(self) -> QWidget:
-        panel = QWidget(self)
-        panel.setFixedWidth(310)
+        outer = QScrollArea(self)
+        outer.setWidgetResizable(True)
+        outer.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        outer.setMinimumWidth(260)
+        outer.setMaximumWidth(320)
+
+        panel = QWidget(outer)
+        outer.setWidget(panel)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(8)
@@ -312,11 +318,13 @@ class MapEditorWindow(QMainWindow):
         summary_layout = QVBoxLayout(summary_group)
 
         self.lbl_map_size = QLabel(summary_group)
+        self.lbl_map_size.setWordWrap(True)
         self.lbl_counts = QLabel(summary_group)
         self.lbl_counts.setWordWrap(True)
 
         self.lbl_parking_capacity = QLabel(summary_group)
         self.lbl_parking_capacity.setAlignment(Qt.AlignCenter)
+        self.lbl_parking_capacity.setWordWrap(True)
         self.lbl_parking_capacity.setStyleSheet(
             "QLabel { background-color: #E3F2FD; color: #0D47A1; "
             "font-weight: bold; font-size: 13px; padding: 6px; "
@@ -390,7 +398,7 @@ class MapEditorWindow(QMainWindow):
         validation_layout.addWidget(self.validation_list)
         layout.addWidget(validation_group, stretch=1)
 
-        return panel
+        return outer
 
     @staticmethod
     def _make_double_spin(
@@ -619,12 +627,26 @@ class MapEditorWindow(QMainWindow):
         self._current_path = target
         self._update_file_status()
 
+    def fit_map_to_view(self) -> None:
+        """Scale canvas so the entire map fits inside the scroll viewport."""
+        vp = self.scroll_area.viewport()
+        if vp.width() > 50 and vp.height() > 50:
+            self.canvas.fit_to_viewport(vp.width(), vp.height())
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """Auto-fit the map on first show once viewport geometry is finalized."""
+        super().showEvent(event)
+        if not self._initial_fit_done:
+            self._initial_fit_done = True
+            QTimer.singleShot(0, self.fit_map_to_view)
+
     def _reset_with_map(self, rmap: RestaurantMap, path: Path | None) -> None:
         self._rmap = rmap
         self._current_path = path
         self._undo_stack.clear()
         self._redo_stack.clear()
         self.canvas.set_map(self._rmap)
+        self.fit_map_to_view()
         self._refresh_all()
 
     def _on_load_dialog(self) -> None:
