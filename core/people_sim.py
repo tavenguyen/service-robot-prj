@@ -732,57 +732,13 @@ def _compute_social_force(
     p_vy = person.vy
     p_group_id = person.group_id
 
-    def _accumulate(
-        ox: float,
-        oy: float,
-        obs_radius: float,
-        *,
-        force_range: float,
-        gain: float,
-        tan_weight: float,
-    ) -> bool:
-        nonlocal rep_vx, rep_vy
-        rx = px - ox
-        ry = py - oy
-        dist_sq = rx * rx + ry * ry
-        if dist_sq >= force_range * force_range:
-            return False
-
-        dist = math.sqrt(dist_sq)
-        if dist > 1e-6:
-            ux = rx / dist
-            uy = ry / dist
-        else:
-            ux = goal_uy
-            uy = -goal_ux
-
-        min_sep = p_radius + obs_radius
-        max_gap = max(force_range - min_sep, 0.05)
-        gap = max(dist - min_sep, 0.02)
-        inv_term = max(0.0, (1.0 / gap) - (1.0 / max_gap))
-        mag = gain * step_speed * inv_term
-
-        rep_vx += mag * ux
-        rep_vy += mag * uy
-
-        ahead = (-ux) * goal_ux + (-uy) * goal_uy
-        if ahead > 0.0:
-            cross = goal_ux * (-uy) - goal_uy * (-ux)
-            if abs(cross) <= TANGENTIAL_HYSTERESIS_BAND:
-                cur_cross = goal_ux * p_vy - goal_uy * p_vx
-                if cur_cross > 0.05:
-                    tx, ty = -goal_uy, goal_ux
-                else:
-                    # Default to right-hand rule when nearly head-on.
-                    tx, ty = goal_uy, -goal_ux
-            elif cross > 0.0:
-                tx, ty = goal_uy, -goal_ux
-            else:
-                tx, ty = -goal_uy, goal_ux
-            tan_mag = tan_weight * mag * ahead
-            rep_vx += tan_mag * tx
-            rep_vy += tan_mag * ty
-        return True
+    sf_range_sq = SOCIAL_FORCE_RANGE * SOCIAL_FORCE_RANGE
+    same_group_range = 0.58
+    same_group_range_sq = same_group_range * same_group_range
+    robot_range_sq = ROBOT_SOCIAL_FORCE_RANGE * ROBOT_SOCIAL_FORCE_RANGE
+    sqrt = math.sqrt
+    hyst_band = TANGENTIAL_HYSTERESIS_BAND
+    cur_cross_pos = (goal_ux * p_vy - goal_uy * p_vx) > 0.05
 
     for other in other_people:
         if (
@@ -791,36 +747,113 @@ def _compute_social_force(
             or other.state in (PersonState.SEATED_WAITING, PersonState.EATING)
         ):
             continue
+        rx = px - other.x
+        ry = py - other.y
+        dist_sq = rx * rx + ry * ry
         same_group = p_group_id is not None and other.group_id == p_group_id
-        _accumulate(
-            other.x,
-            other.y,
-            other.radius,
-            force_range=0.58 if same_group else SOCIAL_FORCE_RANGE,
-            gain=0.12 if same_group else SOCIAL_FORCE_GAIN,
-            tan_weight=0.35 if same_group else SOCIAL_FORCE_TANGENTIAL_WEIGHT,
-        )
+        if same_group:
+            if dist_sq >= same_group_range_sq:
+                continue
+            force_range = same_group_range
+            gain = 0.12
+            tan_weight = 0.35
+        else:
+            if dist_sq >= sf_range_sq:
+                continue
+            force_range = SOCIAL_FORCE_RANGE
+            gain = SOCIAL_FORCE_GAIN
+            tan_weight = SOCIAL_FORCE_TANGENTIAL_WEIGHT
+
+        dist = sqrt(dist_sq)
+        if dist > 1e-6:
+            ux = rx / dist
+            uy = ry / dist
+        else:
+            ux = goal_uy
+            uy = -goal_ux
+
+        min_sep = p_radius + other.radius
+        max_gap = force_range - min_sep
+        if max_gap < 0.05:
+            max_gap = 0.05
+        gap = dist - min_sep
+        if gap < 0.02:
+            gap = 0.02
+        inv_term = (1.0 / gap) - (1.0 / max_gap)
+        if inv_term > 0.0:
+            mag = gain * step_speed * inv_term
+            rep_vx += mag * ux
+            rep_vy += mag * uy
+
+            ahead = (-ux) * goal_ux + (-uy) * goal_uy
+            if ahead > 0.0:
+                cross = goal_ux * (-uy) - goal_uy * (-ux)
+                if -hyst_band <= cross <= hyst_band:
+                    tx, ty = (-goal_uy, goal_ux) if cur_cross_pos else (goal_uy, -goal_ux)
+                elif cross > 0.0:
+                    tx, ty = goal_uy, -goal_ux
+                else:
+                    tx, ty = -goal_uy, goal_ux
+                tan_mag = tan_weight * mag * ahead
+                rep_vx += tan_mag * tx
+                rep_vy += tan_mag * ty
 
     robot_snapshots: Sequence[RobotSnapshot] = (
         _robot_snapshots
         if _robot_snapshots is not None
         else (_extract_robot_snapshots(robots) if robots else ())
     )
-    for rx, ry, r_radius, rvx, rvy in robot_snapshots:
-        pred_x = rx + rvx * ROBOT_LOOKAHEAD_SEC
-        pred_y = ry + rvy * ROBOT_LOOKAHEAD_SEC
-        d_cur_sq = (px - rx) * (px - rx) + (py - ry) * (py - ry)
-        d_pred_sq = (px - pred_x) * (px - pred_x) + (py - pred_y) * (py - pred_y)
-        tx_r, ty_r = (pred_x, pred_y) if d_pred_sq < d_cur_sq else (rx, ry)
-        if _accumulate(
-            tx_r,
-            ty_r,
-            r_radius,
-            force_range=ROBOT_SOCIAL_FORCE_RANGE,
-            gain=ROBOT_SOCIAL_FORCE_GAIN,
-            tan_weight=ROBOT_SOCIAL_FORCE_TANGENTIAL_WEIGHT,
-        ):
-            has_nearby_robot = True
+    lookahead = ROBOT_LOOKAHEAD_SEC
+    for rx_r, ry_r, r_radius, rvx, rvy in robot_snapshots:
+        dx0 = px - rx_r
+        dy0 = py - ry_r
+        d_cur_sq = dx0 * dx0 + dy0 * dy0
+        pred_x = rx_r + rvx * lookahead
+        pred_y = ry_r + rvy * lookahead
+        dx1 = px - pred_x
+        dy1 = py - pred_y
+        d_pred_sq = dx1 * dx1 + dy1 * dy1
+        if d_pred_sq < d_cur_sq:
+            rx, ry, dist_sq = dx1, dy1, d_pred_sq
+        else:
+            rx, ry, dist_sq = dx0, dy0, d_cur_sq
+        if dist_sq >= robot_range_sq:
+            continue
+
+        has_nearby_robot = True
+        dist = sqrt(dist_sq)
+        if dist > 1e-6:
+            ux = rx / dist
+            uy = ry / dist
+        else:
+            ux = goal_uy
+            uy = -goal_ux
+
+        min_sep = p_radius + r_radius
+        max_gap = ROBOT_SOCIAL_FORCE_RANGE - min_sep
+        if max_gap < 0.05:
+            max_gap = 0.05
+        gap = dist - min_sep
+        if gap < 0.02:
+            gap = 0.02
+        inv_term = (1.0 / gap) - (1.0 / max_gap)
+        if inv_term > 0.0:
+            mag = ROBOT_SOCIAL_FORCE_GAIN * step_speed * inv_term
+            rep_vx += mag * ux
+            rep_vy += mag * uy
+
+            ahead = (-ux) * goal_ux + (-uy) * goal_uy
+            if ahead > 0.0:
+                cross = goal_ux * (-uy) - goal_uy * (-ux)
+                if -hyst_band <= cross <= hyst_band:
+                    tx, ty = (-goal_uy, goal_ux) if cur_cross_pos else (goal_uy, -goal_ux)
+                elif cross > 0.0:
+                    tx, ty = goal_uy, -goal_ux
+                else:
+                    tx, ty = -goal_uy, goal_ux
+                tan_mag = ROBOT_SOCIAL_FORCE_TANGENTIAL_WEIGHT * mag * ahead
+                rep_vx += tan_mag * tx
+                rep_vy += tan_mag * ty
 
     rep_norm = math.hypot(rep_vx, rep_vy)
     max_ratio = ROBOT_SOCIAL_FORCE_MAX_RATIO if has_nearby_robot else SOCIAL_FORCE_MAX_RATIO
@@ -1190,7 +1223,7 @@ def step_all_people(
         else (_extract_robot_snapshots(robots) if robots else ())
     )
     obs_index = static_index if static_index is not None else StaticObstacleIndex(rmap)
-    tables_by_id = {table.id: table for table in rmap.tables}
+    tables_by_id: dict[int, Any] | None = None
 
     for person in active_neighbors:
         if person.is_roaming:
@@ -1205,6 +1238,8 @@ def step_all_people(
                 _robot_snapshots=robot_snapshots,
             )
         elif person.state in (PersonState.ENTERING, PersonState.EXITING):
+            if tables_by_id is None:
+                tables_by_id = {table.id: table for table in rmap.tables}
             ignore_chair_pos: tuple[float, float] | None = None
             if person.target_table_id is not None and person.chair_index is not None:
                 table = tables_by_id.get(person.target_table_id)
