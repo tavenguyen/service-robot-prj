@@ -78,6 +78,7 @@ class CustomerFlowManager:
         self._next_group_id: int = 1
         self._next_person_idx: int = 1
         self.replan_count: int = 0
+        self._static_chair_paths: dict[tuple[str, int, int], list[Point2D]] = {}
 
     def is_table_occupied(self, table_id: int) -> bool:
         """Return True if a customer group is currently assigned to table_id."""
@@ -180,14 +181,41 @@ class CustomerFlowManager:
         chair = table.chairs[chair_idx]
         chair_pt = Point2D(chair.x, chair.y)
 
-        plan = plan_astar(self.global_grid, start, chair_pt, snap_goal_to_free=True)
-        if plan.success and plan.path:
-            path = list(plan.path)
+        cache_key = (entrance.id, table.id, chair_idx)
+        base_path = self._static_chair_paths.get(cache_key)
+        if base_path is None:
+            if self.global_grid.is_world_point_free(chair_pt.x, chair_pt.y):
+                plan = plan_astar(self.global_grid, center, chair_pt, snap_goal_to_free=True)
+                if plan.success and plan.path:
+                    base_path = list(plan.path)
+                else:
+                    sw = table.service_waypoint
+                    sw_plan = plan_astar(self.global_grid, center, sw, snap_goal_to_free=True)
+                    base_path = list(sw_plan.path) if sw_plan.success and sw_plan.path else [sw]
+                    base_path.extend(self._table_perimeter_approach(table, base_path[-1], chair_pt))
+            else:
+                sw = table.service_waypoint
+                sw_plan = plan_astar(self.global_grid, center, sw, snap_goal_to_free=True)
+                if sw_plan.success and sw_plan.path:
+                    base_path = list(sw_plan.path)
+                    base_path.extend(self._table_perimeter_approach(table, base_path[-1], chair_pt))
+                else:
+                    plan = plan_astar(self.global_grid, center, chair_pt, snap_goal_to_free=True)
+                    if plan.success and plan.path:
+                        base_path = list(plan.path)
+                    else:
+                        base_path = [sw]
+                        base_path.extend(
+                            self._table_perimeter_approach(table, base_path[-1], chair_pt)
+                        )
+            if not base_path or base_path[-1].distance_to(chair_pt) > 1e-6:
+                base_path.append(chair_pt)
+            self._static_chair_paths[cache_key] = base_path
+
+        if base_path and start.distance_to(base_path[0]) <= 1e-6:
+            path = list(base_path)
         else:
-            sw = table.service_waypoint
-            sw_plan = plan_astar(self.global_grid, start, sw, snap_goal_to_free=True)
-            path = list(sw_plan.path) if sw_plan.success and sw_plan.path else [sw]
-            path.extend(self._table_perimeter_approach(table, path[-1], chair_pt))
+            path = [start, *base_path]
         if not path or path[-1].distance_to(chair_pt) > 1e-6:
             path.append(chair_pt)
 

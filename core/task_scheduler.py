@@ -175,6 +175,7 @@ class TaskScheduler:
         self._orders_by_id: dict[int, DishOrder] = {}
         self._active_orders: list[DishOrder] = []
         self._synced_orders_len: int = 0
+        self._cached_parking_plan: dict[str, tuple[Point2D, Point2D, PlanResult]] = {}
 
     @property
     def n_max(self) -> int:
@@ -305,6 +306,7 @@ class TaskScheduler:
 
         robot = self.get_robot(robot_id)
         if robot is not None:
+            self._cached_parking_plan.pop(robot_id, None)
             unblocked = [
                 idx
                 for idx in ordered_deep
@@ -317,30 +319,37 @@ class TaskScheduler:
                     key=lambda idx: robot.position.distance_to(self.parking_slots[idx]),
                 )
 
+            start_pos = robot.position
             parking_grid = self._planning_grid_for(robot, extra_clearance=0.18)
             best_idx: int | None = None
+            best_plan: PlanResult | None = None
             best_len = math.inf
             for idx in candidates:
                 slot = self.parking_slots[idx]
-                if prefer_nearest and robot.position.distance_to(slot) >= best_len:
+                if prefer_nearest and start_pos.distance_to(slot) >= best_len:
                     break
                 res = plan_path(
                     parking_grid,
-                    robot.position,
+                    start_pos,
                     slot,
-                    robot.planner_type,
+                    PlannerType.ASTAR,
                     snap_goal_to_free=False,
                 )
                 if res.success:
                     if not prefer_nearest:
                         self.reserved_slots[idx] = robot_id
+                        self._cached_parking_plan[robot_id] = (start_pos, slot, res)
                         return slot
                     if res.path_length < best_len:
                         best_len = res.path_length
                         best_idx = idx
+                        best_plan = res
             if best_idx is not None:
+                slot = self.parking_slots[best_idx]
                 self.reserved_slots[best_idx] = robot_id
-                return self.parking_slots[best_idx]
+                if best_plan is not None:
+                    self._cached_parking_plan[robot_id] = (start_pos, slot, best_plan)
+                return slot
 
             # Fallback with tighter clearance: still prefer deepest reachable slot first.
             aware_grid = self._planning_grid_for(robot, extra_clearance=0.12)
@@ -348,18 +357,19 @@ class TaskScheduler:
                 slot = self.parking_slots[idx]
                 res = plan_path(
                     aware_grid,
-                    robot.position,
+                    start_pos,
                     slot,
-                    robot.planner_type,
+                    PlannerType.ASTAR,
                     snap_goal_to_free=False,
                 )
                 if res.success:
                     self.reserved_slots[idx] = robot_id
+                    self._cached_parking_plan[robot_id] = (start_pos, slot, res)
                     return slot
 
             nearest_candidates = sorted(
                 candidates,
-                key=lambda idx: robot.position.distance_to(self.parking_slots[idx]),
+                key=lambda idx: start_pos.distance_to(self.parking_slots[idx]),
             )
             fallback_idx = nearest_candidates[0]
             self.reserved_slots[fallback_idx] = robot_id
@@ -398,6 +408,7 @@ class TaskScheduler:
         return new_slot
 
     def _release_parking_slot(self, robot_id: str) -> None:
+        self._cached_parking_plan.pop(robot_id, None)
         for idx in [k for k, holder in self.reserved_slots.items() if holder == robot_id]:
             del self.reserved_slots[idx]
 
@@ -504,16 +515,32 @@ class TaskScheduler:
 
         return self.global_grid.with_extra_circles(stationary_circles)
 
-    def _build_traffic_cost_map(
+    def _clear_cost_anchors(self, cost_map: np.ndarray, *anchors: Point2D | None) -> None:
+        """Zero out soft congestion penalties within 0.8 m of the given world anchors."""
+        grid = self.global_grid
+        rows, cols = grid.rows, grid.cols
+        clear_radius = max(1, int(round(0.8 / grid.resolution)))
+        for anchor in anchors:
+            if anchor is None:
+                continue
+            arc = grid.world_to_grid(anchor.x, anchor.y)
+            if arc is None:
+                continue
+            r0 = max(0, arc[0] - clear_radius)
+            r1 = min(rows, arc[0] + clear_radius + 1)
+            c0 = max(0, arc[1] - clear_radius)
+            c1 = min(cols, arc[1] + clear_radius + 1)
+            cost_map[r0:r1, c0:c1] = 0.0
+
+    def _build_base_traffic_cost_map(
         self,
-        robot: OmniRobot,
-        target: Point2D | None = None,
+        exclude_robot: OmniRobot | None = None,
     ) -> np.ndarray | None:
-        """Build a resolution-scaled, capped soft congestion cost map from active robots."""
+        """Build a shared, capped soft congestion cost map from active robots."""
         active_others = [
             other
             for other in self.robots
-            if other is not robot
+            if other is not exclude_robot
             and (
                 bool(other.global_path)
                 or other.state not in (RobotState.IDLE_IN_PARKING, RobotState.WAITING_PICKUP_SLOT)
@@ -555,22 +582,27 @@ class TaskScheduler:
             cost_map += robot_stamp
 
         np.minimum(cost_map, 0.25, out=cost_map)
-
-        # Do not penalize cells right around the robot's own start or target goal.
-        clear_radius = max(1, int(round(0.8 / grid.resolution)))
-        for anchor in (robot.position, target):
-            if anchor is None:
-                continue
-            arc = grid.world_to_grid(anchor.x, anchor.y)
-            if arc is None:
-                continue
-            r0 = max(0, arc[0] - clear_radius)
-            r1 = min(rows, arc[0] + clear_radius + 1)
-            c0 = max(0, arc[1] - clear_radius)
-            c1 = min(cols, arc[1] + clear_radius + 1)
-            cost_map[r0:r1, c0:c1] = 0.0
-
         return cost_map
+
+    def _build_traffic_cost_map(
+        self,
+        robot: OmniRobot,
+        target: Point2D | None = None,
+    ) -> np.ndarray | None:
+        """Build a resolution-scaled, capped soft congestion cost map from active robots."""
+        cost_map = self._build_base_traffic_cost_map(exclude_robot=robot)
+        if cost_map is None:
+            return None
+        # Do not penalize cells right around the robot's own start or target goal.
+        self._clear_cost_anchors(cost_map, robot.position, target)
+        return cost_map
+
+    def _apply_plan_result(self, robot: OmniRobot, result: PlanResult) -> PlanResult:
+        robot.global_path = list(result.path)
+        robot.last_plan_time_ms = result.plan_time_ms
+        robot.last_visited_nodes = result.visited_nodes
+        robot.plan_count += 1
+        return result
 
     def _plan_robot_to(
         self,
@@ -579,6 +611,21 @@ class TaskScheduler:
         *,
         include_people: bool = False,
     ) -> PlanResult:
+        cached = self._cached_parking_plan.pop(robot.id, None)
+        if (
+            cached is not None
+            and not include_people
+            and robot.state in (RobotState.IDLE_IN_PARKING, RobotState.WAITING_PICKUP_SLOT)
+        ):
+            cached_start, cached_slot, cached_res = cached
+            if (
+                cached_res.success
+                and cached_res.algorithm == robot.planner_type
+                and target.distance_to(cached_slot) <= 1e-4
+                and robot.position.distance_to(cached_start) <= 1e-4
+            ):
+                return self._apply_plan_result(robot, cached_res)
+
         aware_grid = self._planning_grid_for(robot, include_people=include_people)
         cost_map = (
             self._build_traffic_cost_map(robot, target)
@@ -619,11 +666,7 @@ class TaskScheduler:
                 snap_goal_to_free=True,
                 cost_map=cost_map,
             )
-        robot.global_path = list(result.path)
-        robot.last_plan_time_ms = result.plan_time_ms
-        robot.last_visited_nodes = result.visited_nodes
-        robot.plan_count += 1
-        return result
+        return self._apply_plan_result(robot, result)
 
     def _replan_for_current_state(self, robot: OmniRobot) -> PlanResult | None:
         include_people = robot.stuck_replan_count > 0
@@ -951,6 +994,7 @@ class TaskScheduler:
 
         self.reserved_slots.clear()
         self.reserved_waypoints.clear()
+        self._cached_parking_plan.clear()
 
         for robot in self.robots:
             slot = self._allocate_parking_slot(robot.id)
@@ -1015,7 +1059,13 @@ class TaskScheduler:
                     if self._is_table_seated(tid):
                         self.place_random_order(tid, spawn_customer_if_empty=False)
 
-    def _acquire_pickup_or_wait(self, robot: OmniRobot) -> None:
+    def _acquire_pickup_or_wait(
+        self,
+        robot: OmniRobot,
+        *,
+        precomputed_plan: PlanResult | None = None,
+        precomputed_target: Point2D | None = None,
+    ) -> None:
         free_wps = [
             wp
             for wp in self.rmap.kitchen.pickup_waypoints
@@ -1023,12 +1073,21 @@ class TaskScheduler:
         ]
         if free_wps:
             wp = min(free_wps, key=lambda w: math.hypot(w.x - robot.x, w.y - robot.y))
+            wp_pt = Point2D(wp.x, wp.y)
             self._release_parking_slot(robot.id)
             robot.assigned_parking_slot = None
             self.reserved_waypoints[wp.id] = robot.id
             robot.assigned_pickup_id = wp.id
             robot.state = RobotState.AT_PICKUP_COUNTER
-            self._plan_robot_to(robot, Point2D(wp.x, wp.y))
+            if (
+                precomputed_plan is not None
+                and precomputed_target is not None
+                and precomputed_plan.algorithm == robot.planner_type
+                and wp_pt.distance_to(precomputed_target) <= 1e-4
+            ):
+                self._apply_plan_result(robot, precomputed_plan)
+            else:
+                self._plan_robot_to(robot, wp_pt)
             return
 
         slot = self._allocate_parking_slot(robot.id)
@@ -1093,6 +1152,12 @@ class TaskScheduler:
         clean_evaluated = 0
         max_clean_evals = 4
 
+        base_cost_map = (
+            self._build_base_traffic_cost_map() if self.enable_traffic_cost else None
+        )
+        if base_cost_map is not None:
+            self._clear_cost_anchors(base_cost_map, target)
+
         for candidate in ordered:
             if clean_evaluated >= max_clean_evals:
                 break
@@ -1103,16 +1168,16 @@ class TaskScheduler:
             ):
                 break
             aware_grid = self._planning_grid_for(candidate)
-            cost_map = (
-                self._build_traffic_cost_map(candidate, target)
-                if self.enable_traffic_cost
-                else None
-            )
+            if base_cost_map is not None:
+                cost_map = base_cost_map.copy()
+                self._clear_cost_anchors(cost_map, candidate.position)
+            else:
+                cost_map = None
             res = plan_path(
                 aware_grid,
                 candidate.position,
                 target,
-                candidate.planner_type,
+                PlannerType.ASTAR,
                 snap_goal_to_free=True,
                 cost_map=cost_map,
             )
@@ -1144,6 +1209,9 @@ class TaskScheduler:
         if not idle_robots:
             return
 
+        dispatched = 0
+        max_dispatch_per_tick = 1
+
         ready_count = self._ready_dish_count()
         if ready_count > 0:
             enroute_capacity = sum(
@@ -1153,18 +1221,27 @@ class TaskScheduler:
             )
             wps = self.rmap.kitchen.pickup_waypoints
             if wps:
-                while ready_count > enroute_capacity and idle_robots:
+                while (
+                    ready_count > enroute_capacity
+                    and idle_robots
+                    and dispatched < max_dispatch_per_tick
+                ):
                     free_wps = [wp for wp in wps if wp.id not in self.reserved_waypoints]
                     target_wps = free_wps if free_wps else wps
                     cx = sum(wp.x for wp in target_wps) / len(target_wps)
                     cy = sum(wp.y for wp in target_wps) / len(target_wps)
                     pickup_ref = Point2D(cx, cy)
-                    robot, _ = self._select_unblocked_idle_robot(idle_robots, pickup_ref)
+                    robot, pre_plan = self._select_unblocked_idle_robot(idle_robots, pickup_ref)
                     idle_robots.remove(robot)
-                    self._acquire_pickup_or_wait(robot)
+                    self._acquire_pickup_or_wait(
+                        robot,
+                        precomputed_plan=pre_plan,
+                        precomputed_target=pickup_ref,
+                    )
                     enroute_capacity += ROBOT_TRAY_CAPACITY - len(robot.tray)
+                    dispatched += 1
 
-        if not idle_robots:
+        if not idle_robots or dispatched >= max_dispatch_per_tick:
             return
 
         pending_tables: list[int] = []
@@ -1180,7 +1257,7 @@ class TaskScheduler:
                 pending_tables.append(order.table_id)
 
         for tid in pending_tables:
-            if not idle_robots:
+            if not idle_robots or dispatched >= max_dispatch_per_tick:
                 break
             table = self._tables_by_id[tid]
             wp = table.service_waypoint
@@ -1194,13 +1271,11 @@ class TaskScheduler:
             robot.waypoint_blocked_timer = 0.0
             robot.state = RobotState.MOVING_TO_TABLE_ORDER
             self.table_order_robot[tid] = robot.id
-            if pre_plan is not None:
-                robot.global_path = list(pre_plan.path)
-                robot.last_plan_time_ms = pre_plan.plan_time_ms
-                robot.last_visited_nodes = pre_plan.visited_nodes
-                robot.plan_count += 1
+            if pre_plan is not None and pre_plan.algorithm == robot.planner_type:
+                self._apply_plan_result(robot, pre_plan)
             else:
                 self._plan_robot_to(robot, wp)
+            dispatched += 1
 
     def _check_table_arrival(
         self,
