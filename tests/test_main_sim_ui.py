@@ -483,3 +483,38 @@ def test_fleet_profile_cache_display_and_flexible_user_add_remove(
         assert panel.btn_add_robot.isEnabled() is True
     finally:
         window2.close()
+
+
+def test_local_map_dialog_open_toggle_and_update(qapp: QApplication) -> None:
+    window = _make_window()
+    try:
+        assert window._local_map_dialog is None
+
+        window.control_panel.btn_open_local_map.click()
+        dlg = window._local_map_dialog
+        assert dlg is not None
+        assert dlg.isVisible() is True
+        assert dlg.isModal() is False
+
+        active_id = window._active_robot_id
+        assert active_id is not None
+        assert active_id in dlg.lbl_summary.text()
+
+        window.step_once()
+        assert dlg.local_widget.hit_count >= 0
+        assert active_id in dlg.lbl_summary.text()
+
+        heading_up_idx = dlg.combo_orientation.findData(True)
+        assert heading_up_idx >= 0
+        dlg.combo_orientation.setCurrentIndex(heading_up_idx)
+        assert dlg.local_widget.heading_up is True
+
+        for chk in (dlg.chk_lidar, dlg.chk_dwa_path, dlg.chk_safety_rings):
+            initial = chk.isChecked()
+            chk.setChecked(not initial)
+            chk.setChecked(initial)
+
+        dlg.close()
+        assert dlg.isVisible() is False
+    finally:
+        window.close()

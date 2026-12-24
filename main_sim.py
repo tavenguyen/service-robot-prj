@@ -32,6 +32,7 @@ from core.omni_robot import ManualKeyInput, OmniRobot
 from core.task_scheduler import TaskScheduler
 from ui.control_panel import ControlPanel
 from ui.fleet_optimizer_dialog import FleetOptimizerDialog
+from ui.local_map_widget import LocalMapDialog
 from ui.order_dialog import OrderDialog
 from ui.sim_canvas import DebugLayerConfig, SimCanvas
 
@@ -87,6 +88,7 @@ class MainSimWindow(QMainWindow):
 
         self.canvas = SimCanvas(self.scheduler, self)
         self.control_panel = ControlPanel(self)
+        self._local_map_dialog: LocalMapDialog | None = None
 
         self._init_actions()
         self._init_menus()
@@ -159,6 +161,9 @@ class MainSimWindow(QMainWindow):
         self.action_reset_zoom = QAction("Reset Zoom (50 px/m)", self)
         self.action_reset_zoom.triggered.connect(self.canvas.reset_zoom)
 
+        self.action_local_map = QAction("Local Map View", self)
+        self.action_local_map.triggered.connect(self.open_local_map_dialog)
+
         self.action_find_optimal_robots = QAction("Tìm số robot tối ưu (R*)...", self)
         self.action_find_optimal_robots.triggered.connect(self.open_fleet_optimizer_dialog)
 
@@ -174,6 +179,8 @@ class MainSimWindow(QMainWindow):
         view_menu.addAction(self.action_zoom_out)
         view_menu.addAction(self.action_fit_map)
         view_menu.addAction(self.action_reset_zoom)
+        view_menu.addSeparator()
+        view_menu.addAction(self.action_local_map)
 
         tools_menu = menu_bar.addMenu("Tools")
         tools_menu.addAction(self.action_find_optimal_robots)
@@ -219,6 +226,9 @@ class MainSimWindow(QMainWindow):
         self.control_panel.open_fleet_optimizer_requested.connect(
             self.open_fleet_optimizer_dialog
         )
+        self.control_panel.open_local_map_requested.connect(
+            self.open_local_map_dialog
+        )
         self.control_panel.active_robot_changed.connect(self._on_robot_selected)
         self.control_panel.manual_mode_toggled.connect(self._on_manual_mode_toggled)
         self.control_panel.planner_changed.connect(self._on_planner_changed)
@@ -253,6 +263,8 @@ class MainSimWindow(QMainWindow):
         )
         self.canvas.set_active_robot_id(self._active_robot_id)
         self.canvas.update()
+        if self._local_map_dialog is not None and self._local_map_dialog.isVisible():
+            self._local_map_dialog.update_view(self._active_robot())
         self._update_status_bar()
 
     def _update_status_bar(self) -> None:
@@ -348,6 +360,8 @@ class MainSimWindow(QMainWindow):
         """Stop simulation timer and remove global event filter on close."""
         self._sim_running = False
         self.sim_timer.stop()
+        if self._local_map_dialog is not None:
+            self._local_map_dialog.close()
         app = QApplication.instance()
         if app is not None and self._app_filter_installed:
             app.removeEventFilter(self)
@@ -357,6 +371,15 @@ class MainSimWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Slots & actions
     # ------------------------------------------------------------------
+
+    def open_local_map_dialog(self) -> None:
+        """Lazily open or focus the non-modal LocalMapDialog for the active robot."""
+        if self._local_map_dialog is None:
+            self._local_map_dialog = LocalMapDialog(parent=self)
+        self._local_map_dialog.update_view(self._active_robot())
+        self._local_map_dialog.show()
+        self._local_map_dialog.raise_()
+        self._local_map_dialog.activateWindow()
 
     def open_order_dialog(self, table_id: int) -> None:
         """Open OrderDialog for table_id and enqueue selected dishes on accept."""

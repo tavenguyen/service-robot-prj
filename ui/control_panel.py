@@ -33,6 +33,7 @@ class ControlPanel(QWidget):
     remove_robot_requested = pyqtSignal(str)
     apply_recommended_robots_requested = pyqtSignal()
     open_fleet_optimizer_requested = pyqtSignal()
+    open_local_map_requested = pyqtSignal()
     active_robot_changed = pyqtSignal(str)
     manual_mode_toggled = pyqtSignal(bool)
     planner_changed = pyqtSignal(str, str)
@@ -132,6 +133,9 @@ class ControlPanel(QWidget):
             self.chk_body_frame,
         ):
             layout.addWidget(chk)
+
+        self.btn_open_local_map = QPushButton("Khung Local Map...", group)
+        layout.addWidget(self.btn_open_local_map)
 
         self.lbl_robot_state = QLabel(f"State: - | Tray: 0/{ROBOT_TRAY_CAPACITY}", group)
         self.lbl_plan_time = QLabel("Plan Time: 0.0 ms", group)
@@ -233,6 +237,8 @@ class ControlPanel(QWidget):
         ):
             chk.toggled.connect(self._on_debug_layer_toggled)
 
+        self.btn_open_local_map.clicked.connect(self._on_open_local_map_clicked)
+
         self.chk_auto_customer_flow.toggled.connect(self._on_auto_customer_flow_toggled)
         self.chk_auto_random_order.toggled.connect(self._on_auto_random_order_toggled)
         self.slider_order_interval.valueChanged.connect(self._on_order_interval_changed)
@@ -308,6 +314,10 @@ class ControlPanel(QWidget):
     def _on_debug_layer_toggled(self, _checked: bool) -> None:
         if not self._syncing:
             self.debug_layers_changed.emit(self.debug_layer_dict())
+
+    def _on_open_local_map_clicked(self) -> None:
+        if not self._syncing:
+            self.open_local_map_requested.emit()
 
     def _on_auto_customer_flow_toggled(self, checked: bool) -> None:
         if not self._syncing:
