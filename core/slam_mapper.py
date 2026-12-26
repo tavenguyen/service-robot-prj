@@ -35,7 +35,8 @@ _SCAN_MATCH_MIN_OCCUPIED: int = 20
 _SCAN_MATCH_DXY: tuple[float, ...] = (-0.1, 0.0, 0.1)
 _SCAN_MATCH_DTHETA: tuple[float, ...] = (-0.05, 0.0, 0.05)
 
-_UNREACHABLE_SKIP_RADIUS_M: float = 0.80
+_UNREACHABLE_SKIP_RADIUS_M: float = 0.45
+_UNREACHABLE_TTL_SEC: float = 30.0
 EXPLORE_INFLATION_M: float = max(INFLATION_RADIUS, SAFETY_BRAKE_DISTANCE + 0.02)
 
 
@@ -48,6 +49,7 @@ class SlamMetrics:
     recall: float
     iou: float
     elapsed_sec: float = 0.0
+    stop_reason: str = ""
 
 
 def _circular_dilate(mask: np.ndarray, radius_m: float, resolution: float) -> np.ndarray:
@@ -116,7 +118,7 @@ class SlamMapper:
         *,
         resolution: float = DEFAULT_RESOLUTION,
         use_scan_matching: bool = False,
-        min_cluster_size: int = 3,
+        min_cluster_size: int = 5,
     ) -> None:
         _require_positive_finite(resolution, "resolution")
         if isinstance(min_cluster_size, bool) or not isinstance(min_cluster_size, int) or min_cluster_size < 1:
@@ -137,6 +139,7 @@ class SlamMapper:
         )
         self.frontier_points: list[Point2D] = []
         self._unreachable_cells: list[tuple[int, int]] = []
+        self._unreachable_timestamps: dict[tuple[int, int], float] = {}
         self.visited_goals: list[tuple[int, int]] = self._unreachable_cells
 
     @property
@@ -381,12 +384,30 @@ class SlamMapper:
         self.frontier_points = centroids
         return clusters
 
+    def _prune_expired_unreachable(self, now_sec: float | None) -> None:
+        if now_sec is None or not self._unreachable_timestamps:
+            return
+        expired = [
+            cell
+            for cell, ts in self._unreachable_timestamps.items()
+            if (now_sec - ts) >= _UNREACHABLE_TTL_SEC
+        ]
+        for cell in expired:
+            self._unreachable_timestamps.pop(cell, None)
+            if cell in self._unreachable_cells:
+                self._unreachable_cells.remove(cell)
+
     def _is_near_unreachable(self, pt: Point2D) -> bool:
         for ur, uc in self._unreachable_cells:
             upt = self._cell_to_world(ur, uc)
             if pt.distance_to(upt) <= _UNREACHABLE_SKIP_RADIUS_M:
                 return True
         return False
+
+    def clear_unreachable(self) -> None:
+        """Clear temporarily blacklisted frontier cells for a fresh retry pass."""
+        self._unreachable_cells.clear()
+        self._unreachable_timestamps.clear()
 
     def build_planning_grid(
         self,
@@ -416,8 +437,11 @@ class SlamMapper:
         self,
         x: float,
         y: float,
+        *,
+        now_sec: float | None = None,
     ) -> tuple[Point2D | None, PlanResult | None, list[Point2D]]:
-        """Choose the nearest reachable frontier and return (goal, plan_result, all_frontiers)."""
+        """Choose the best reachable frontier (favoring large + close) and return its A* plan."""
+        self._prune_expired_unreachable(now_sec)
         clusters = self.detect_frontiers()
         if not clusters:
             return (None, None, self.frontier_points)
@@ -427,7 +451,9 @@ class SlamMapper:
         for cluster, centroid in zip(clusters, self.frontier_points, strict=False):
             if self._is_near_unreachable(centroid):
                 continue
-            candidates.append((start.distance_to(centroid), centroid, cluster))
+            dist = start.distance_to(centroid)
+            size_bonus = 1.0 + 0.15 * min(len(cluster), 40)
+            candidates.append((dist / size_bonus, centroid, cluster))
 
         candidates.sort(key=lambda item: item[0])
 
@@ -462,11 +488,13 @@ class SlamMapper:
         goal, _, frontiers = self.plan_goal_and_path(x, y)
         return (goal, frontiers)
 
-    def mark_unreachable(self, goal: Point2D) -> None:
-        """Record a frontier goal cell as unreachable so the explorer skips it."""
+    def mark_unreachable(self, goal: Point2D, *, now_sec: float | None = None) -> None:
+        """Record a frontier goal cell as temporarily unreachable so the explorer skips it."""
         cell = self._world_to_cell_clamped(goal.x, goal.y)
         if cell not in self._unreachable_cells:
             self._unreachable_cells.append(cell)
+        if now_sec is not None:
+            self._unreachable_timestamps[cell] = float(now_sec)
 
     def export_global_grid(self, inflation_radius: float = INFLATION_RADIUS) -> GlobalOccupancyGrid:
         """Export an inflated GlobalOccupancyGrid treating UNKNOWN cells as OCCUPIED."""
@@ -478,9 +506,12 @@ class SlamMapper:
         self,
         ground_truth_grid: GlobalOccupancyGrid,
         elapsed_sec: float = 0.0,
+        stop_reason: str = "",
     ) -> SlamMetrics:
-        """Compute coverage, precision, recall, and IoU against a ground truth occupancy grid."""
-        gt_occ = ground_truth_grid.grid == CELL_OCCUPIED
+        """Compute coverage, precision, recall, and IoU against uninflated ground truth."""
+        raw_gt = getattr(ground_truth_grid, "raw_grid", None)
+        gt_source = raw_gt if raw_gt is not None else ground_truth_grid.grid
+        gt_occ = gt_source == CELL_OCCUPIED
         slam_occ = self.state_grid == CELL_OCCUPIED
 
         if gt_occ.shape != slam_occ.shape:
@@ -502,4 +533,5 @@ class SlamMapper:
             recall=float(recall),
             iou=float(iou),
             elapsed_sec=float(elapsed_sec),
+            stop_reason=stop_reason,
         )

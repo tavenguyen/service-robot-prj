@@ -1051,16 +1051,6 @@ class TaskScheduler:
 
     def skip_slam_mapping(self) -> None:
         """Abort Phase 1 (MAPPING) immediately and restore the ground-truth map for SERVICE."""
-        explorer = self.get_robot(self.slam_robot_id) if self.slam_robot_id is not None else None
-        if explorer is not None:
-            explorer.state = RobotState.IDLE_IN_PARKING
-            explorer.global_path.clear()
-            explorer.dwa_trajectories.clear()
-            explorer.vx = 0.0
-            explorer.vy = 0.0
-            explorer.omega = 0.0
-            explorer.reset_stuck_state()
-
         self.slam_mapper = None
         self.slam_goal = None
         self.last_slam_metrics = None
@@ -1072,7 +1062,16 @@ class TaskScheduler:
         self.global_grid = self._ground_truth_grid
         self.phase = SimPhase.SERVICE
 
-    def finish_slam_mapping(self) -> SlamMetrics | None:
+        explorer = self.get_robot(self.slam_robot_id) if self.slam_robot_id is not None else None
+        if explorer is not None:
+            explorer.vx = 0.0
+            explorer.vy = 0.0
+            explorer.omega = 0.0
+            explorer.dwa_trajectories.clear()
+            explorer.reset_stuck_state()
+            self._send_robot_to_parking(explorer)
+
+    def finish_slam_mapping(self, *, stop_reason: str = "no_frontiers") -> SlamMetrics | None:
         """Finalize Phase 1 (MAPPING), evaluate map quality, and switch to SERVICE."""
         if self.slam_mapper is None:
             self.phase = SimPhase.SERVICE
@@ -1081,6 +1080,7 @@ class TaskScheduler:
         metrics = self.slam_mapper.compute_map_quality(
             self._ground_truth_grid,
             elapsed_sec=self.slam_elapsed_sec,
+            stop_reason=stop_reason,
         )
         self.last_slam_metrics = metrics
         self.global_grid = self.slam_mapper.export_global_grid(
@@ -1092,18 +1092,26 @@ class TaskScheduler:
         self._slam_stuck_timer = 0.0
         self._slam_backoff_timer = 0.0
         self._slam_backoff_dir = (0.0, 0.0)
+        self.phase = SimPhase.SERVICE
 
         explorer = self.get_robot(self.slam_robot_id) if self.slam_robot_id is not None else None
         if explorer is not None:
-            explorer.state = RobotState.IDLE_IN_PARKING
-            explorer.global_path.clear()
-            explorer.dwa_trajectories.clear()
             explorer.vx = 0.0
             explorer.vy = 0.0
             explorer.omega = 0.0
+            explorer.dwa_trajectories.clear()
             explorer.reset_stuck_state()
+            self._send_robot_to_parking(explorer)
+            if (
+                explorer.assigned_parking_slot is not None
+                and explorer.position.distance_to(explorer.assigned_parking_slot)
+                > PARKING_ARRIVAL_RADIUS
+                and not explorer.global_path
+            ):
+                self._reallocate_parking_slot_if_blocked(explorer, force_switch=True)
+                if explorer.assigned_parking_slot is not None:
+                    self._plan_robot_to(explorer, explorer.assigned_parking_slot)
 
-        self.phase = SimPhase.SERVICE
         return metrics
 
     def _step_slam_mapping(self, dt: float) -> None:
@@ -1154,8 +1162,11 @@ class TaskScheduler:
                     self._slam_stuck_timer = 0.0
                 else:
                     self._slam_stuck_timer += dt
-                    if self._slam_stuck_timer >= 1.8:
-                        self.slam_mapper.mark_unreachable(self.slam_goal)
+                    if self._slam_stuck_timer >= 2.5:
+                        self.slam_mapper.mark_unreachable(
+                            self.slam_goal,
+                            now_sec=self.slam_elapsed_sec,
+                        )
                         scan = explorer.last_scan
                         if scan is not None and scan.ranges.size > 0:
                             min_range = float(np.min(scan.ranges))
@@ -1176,14 +1187,29 @@ class TaskScheduler:
         need_replan = (
             self.slam_goal is None
             or not explorer.global_path
-            or explorer.position.distance_to(self.slam_goal) <= 0.45
-            or self._slam_replan_timer >= 1.5
+            or explorer.position.distance_to(self.slam_goal) <= 0.65
+            or self._slam_replan_timer >= 4.0
         )
         if need_replan and self._slam_backoff_timer <= 0.0:
             self._slam_replan_timer = 0.0
-            goal, plan_res, _ = self.slam_mapper.plan_goal_and_path(explorer.x, explorer.y)
-            if goal is None or plan_res is None or self.slam_elapsed_sec >= 180.0:
-                self.finish_slam_mapping()
+            if self.slam_elapsed_sec >= 180.0:
+                self.finish_slam_mapping(stop_reason="timeout")
+                return
+            goal, plan_res, _ = self.slam_mapper.plan_goal_and_path(
+                explorer.x,
+                explorer.y,
+                now_sec=self.slam_elapsed_sec,
+            )
+            if (goal is None or plan_res is None) and self.slam_mapper._unreachable_cells:
+                # Retry pass: clear temporarily blacklisted cells before concluding done.
+                self.slam_mapper.clear_unreachable()
+                goal, plan_res, _ = self.slam_mapper.plan_goal_and_path(
+                    explorer.x,
+                    explorer.y,
+                    now_sec=self.slam_elapsed_sec,
+                )
+            if goal is None or plan_res is None:
+                self.finish_slam_mapping(stop_reason="no_frontiers")
                 return
             if self.slam_goal is None or self.slam_goal.distance_to(goal) > 0.20:
                 self._slam_stuck_anchor = (explorer.x, explorer.y)

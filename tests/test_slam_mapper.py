@@ -9,7 +9,7 @@ import numpy as np
 
 from core.lidar import Lidar2D
 from core.map_io import load_map
-from core.models import MenuItem, RestaurantMap, Wall
+from core.models import MenuItem, RestaurantMap, RobotState, Wall
 from core.occupancy_grid import CELL_FREE, CELL_OCCUPIED, GlobalOccupancyGrid
 from core.slam_mapper import CELL_UNKNOWN, SlamMapper, SlamMetrics
 from core.task_scheduler import SimPhase, TaskScheduler
@@ -229,3 +229,40 @@ def test_vie_restaurant_slam_mapping_regression() -> None:
     if scheduler.phase == SimPhase.MAPPING:
         scheduler.skip_slam_mapping()
         assert scheduler.phase == SimPhase.SERVICE
+
+
+def test_finish_slam_sends_explorer_back_to_parking() -> None:
+    rmap = load_map(Path("config/maps/default_map.json"))
+    scheduler = TaskScheduler(rmap, lidar_noise=False, rng=np.random.default_rng(7))
+    r1 = scheduler.add_robot()
+    r2 = scheduler.add_robot()
+    assert r1 is not None and r2 is not None
+    start_slot = r1.assigned_parking_slot
+    assert start_slot is not None
+
+    scheduler.start_slam_mapping()
+    assert scheduler.phase == SimPhase.MAPPING
+
+    for _ in range(80):
+        scheduler.step(0.05)
+        if scheduler.phase == SimPhase.SERVICE:
+            break
+
+    assert r1.position.distance_to(start_slot) > 0.25
+    scheduler.finish_slam_mapping()
+
+    assert scheduler.phase == SimPhase.SERVICE
+    assert r1.state == RobotState.IDLE_IN_PARKING
+    assert r1.assigned_parking_slot is not None
+    assert bool(r1.global_path) is True
+
+    dist_before = r1.position.distance_to(r1.assigned_parking_slot)
+    collisions = 0
+    for _ in range(40):
+        scheduler.step(0.05)
+        if _has_static_or_robot_collision(rmap, r1, r2):
+            collisions += 1
+
+    dist_after = r1.position.distance_to(r1.assigned_parking_slot)
+    assert collisions == 0
+    assert dist_after < dist_before

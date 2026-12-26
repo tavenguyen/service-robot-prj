@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import time
 from pathlib import Path
@@ -274,6 +275,9 @@ class MainSimWindow(QMainWindow):
         self.control_panel.reset_requested.connect(self._on_reset_requested)
         self.control_panel.start_slam_requested.connect(self._on_start_slam_requested)
         self.control_panel.skip_slam_requested.connect(self._on_skip_slam_requested)
+        self.control_panel.enable_auto_scenario_requested.connect(
+            self._on_enable_auto_scenario_requested
+        )
         self.control_panel.speed_multiplier_changed.connect(
             self._on_speed_multiplier_changed
         )
@@ -377,6 +381,11 @@ class MainSimWindow(QMainWindow):
             ):
                 self._speed_multiplier = 1.0
                 self.control_panel.set_speed_multiplier(1.0)
+                self.control_panel.show_post_slam_hint()
+                self.statusBar().showMessage(
+                    "SLAM xong — Hãy bật Điều khiển Kịch bản để bắt đầu phục vụ",
+                    8000,
+                )
                 break
 
         self._last_steps_executed = steps_done
@@ -481,6 +490,7 @@ class MainSimWindow(QMainWindow):
                     items,
                     spawn_customer_if_empty=True,
                 )
+                self.control_panel.hide_post_slam_hint()
                 self._sync_ui()
 
     def load_map_file(self, path: Path | str) -> bool:
@@ -667,15 +677,26 @@ class MainSimWindow(QMainWindow):
         self._speed_throttled = False
         self._update_status_bar()
 
+    def _on_enable_auto_scenario_requested(self) -> None:
+        self.scheduler.auto_customer_flow = True
+        self.scheduler.auto_random_order = True
+        if len(self.scheduler.roaming_people) == 0:
+            with contextlib.suppress(RuntimeError):
+                self.scheduler.set_roaming_people_count(4)
+        self.control_panel.hide_post_slam_hint()
+        self._sync_ui()
+
     def _on_reset_requested(self) -> None:
         self.scheduler.reset()
         self._pressed_keys.clear()
         self._speed_multiplier = 1.0
         self._speed_throttled = False
         self.control_panel.set_speed_multiplier(1.0)
+        self.control_panel.hide_post_slam_hint()
         self._sync_ui()
 
     def _on_start_slam_requested(self) -> None:
+        self.control_panel.hide_post_slam_hint()
         self.scheduler.start_slam_mapping()
         if self.scheduler.slam_robot_id is not None:
             self._active_robot_id = self.scheduler.slam_robot_id
@@ -686,6 +707,7 @@ class MainSimWindow(QMainWindow):
         self._sync_ui()
 
     def _on_skip_slam_requested(self) -> None:
+        self.control_panel.hide_post_slam_hint()
         self.scheduler.skip_slam_mapping()
         self._sync_ui()
 

@@ -223,8 +223,14 @@ class SlamGlobalMapWidget(QWidget):
             )
         if scheduler.last_slam_metrics is not None:
             metrics = scheduler.last_slam_metrics
+            reason_map = {
+                "no_frontiers": "hết biên",
+                "timeout": "hết giờ",
+            }
+            reason_lbl = reason_map.get(metrics.stop_reason, "")
+            reason_suffix = f" ({reason_lbl})" if reason_lbl else ""
             return (
-                f"Bản đồ Toàn cục SLAM | Quét: {metrics.coverage_pct:.1f}% | "
+                f"Bản đồ Toàn cục SLAM{reason_suffix} | Quét: {metrics.coverage_pct:.1f}% | "
                 f"IoU: {metrics.iou * 100.0:.1f}%"
             )
         return "Bản đồ Toàn cục SLAM"

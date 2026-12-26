@@ -52,6 +52,7 @@ class ControlPanel(QWidget):
     speed_multiplier_changed = pyqtSignal(float)
     start_slam_requested = pyqtSignal()
     skip_slam_requested = pyqtSignal()
+    enable_auto_scenario_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -186,6 +187,45 @@ class ControlPanel(QWidget):
         layout = QVBoxLayout(group)
         layout.setSpacing(6)
 
+        self.post_slam_hint = QWidget(group)
+        self.post_slam_hint.setObjectName("postSlamHint")
+        self.post_slam_hint.setAttribute(Qt.WA_StyledBackground, True)
+        self.post_slam_hint.setStyleSheet(
+            "#postSlamHint {"
+            "  background-color: #E8F5E9;"
+            "  border: 1px solid #81C784;"
+            "  border-radius: 4px;"
+            "}"
+            "#postSlamHint QLabel {"
+            "  border: none;"
+            "  background: transparent;"
+            "  color: #1B5E20;"
+            "}"
+        )
+        hint_layout = QVBoxLayout(self.post_slam_hint)
+        hint_layout.setContentsMargins(8, 6, 8, 6)
+        hint_layout.setSpacing(4)
+        self.lbl_post_slam_hint = QLabel(
+            "SLAM hoàn tất! Bật Auto Customer Flow / Auto Random Order "
+            "hoặc bấm vào bàn để phục vụ.",
+            self.post_slam_hint,
+        )
+        self.lbl_post_slam_hint.setWordWrap(True)
+        hint_layout.addWidget(self.lbl_post_slam_hint)
+
+        hint_btn_row = QHBoxLayout()
+        hint_btn_row.setContentsMargins(0, 0, 0, 0)
+        hint_btn_row.setSpacing(4)
+        self.btn_enable_auto_scenario = QPushButton("Bật nhanh", self.post_slam_hint)
+        self.btn_dismiss_slam_hint = QPushButton("✕", self.post_slam_hint)
+        self.btn_dismiss_slam_hint.setFixedWidth(28)
+        hint_btn_row.addWidget(self.btn_enable_auto_scenario, stretch=1)
+        hint_btn_row.addWidget(self.btn_dismiss_slam_hint)
+        hint_layout.addLayout(hint_btn_row)
+
+        self.post_slam_hint.setVisible(False)
+        layout.addWidget(self.post_slam_hint)
+
         self.chk_auto_customer_flow = QCheckBox("Auto Customer Flow", group)
         self.chk_auto_random_order = QCheckBox("Auto Random Order", group)
         layout.addWidget(self.chk_auto_customer_flow)
@@ -275,6 +315,8 @@ class ControlPanel(QWidget):
         self.combo_speed.currentIndexChanged.connect(self._on_speed_changed)
         self.btn_start_slam.clicked.connect(self._on_start_slam_clicked)
         self.btn_skip_slam.clicked.connect(self._on_skip_slam_clicked)
+        self.btn_enable_auto_scenario.clicked.connect(self._on_enable_auto_scenario_clicked)
+        self.btn_dismiss_slam_hint.clicked.connect(self._on_dismiss_slam_hint_clicked)
 
     def _on_add_robot_clicked(self) -> None:
         if not self._syncing:
@@ -348,12 +390,33 @@ class ControlPanel(QWidget):
         if not self._syncing:
             self.open_local_map_requested.emit()
 
+    def show_post_slam_hint(self) -> None:
+        """Show the non-blocking post-SLAM scenario guidance banner."""
+        self.post_slam_hint.setVisible(True)
+
+    def hide_post_slam_hint(self) -> None:
+        """Hide the non-blocking post-SLAM scenario guidance banner."""
+        self.post_slam_hint.setVisible(False)
+
+    def _on_enable_auto_scenario_clicked(self) -> None:
+        if not self._syncing:
+            self.hide_post_slam_hint()
+            self.enable_auto_scenario_requested.emit()
+
+    def _on_dismiss_slam_hint_clicked(self) -> None:
+        if not self._syncing:
+            self.hide_post_slam_hint()
+
     def _on_auto_customer_flow_toggled(self, checked: bool) -> None:
         if not self._syncing:
+            if checked:
+                self.hide_post_slam_hint()
             self.auto_customer_flow_toggled.emit(checked)
 
     def _on_auto_random_order_toggled(self, checked: bool) -> None:
         if not self._syncing:
+            if checked:
+                self.hide_post_slam_hint()
             self.auto_random_order_toggled.emit(checked)
 
     def _on_order_interval_changed(self, value: int) -> None:
@@ -364,6 +427,8 @@ class ControlPanel(QWidget):
     def _on_roaming_people_changed(self, value: int) -> None:
         self.lbl_roaming_people.setText(f"Roaming People: {value}")
         if not self._syncing:
+            if value > 0:
+                self.hide_post_slam_hint()
             self.roaming_people_changed.emit(value)
 
     def _on_start_clicked(self) -> None:
@@ -549,8 +614,15 @@ class ControlPanel(QWidget):
                 )
             elif scheduler.last_slam_metrics is not None:
                 ms = scheduler.last_slam_metrics
+                reason_map = {
+                    "no_frontiers": "hết biên",
+                    "timeout": "hết giờ",
+                }
+                reason_lbl = reason_map.get(ms.stop_reason, "")
+                reason_suffix = f" ({reason_lbl})" if reason_lbl else ""
                 slam_text = (
-                    f"Pha: SERVICE | SLAM IoU: {ms.iou * 100:.1f}% | Quét: {ms.coverage_pct:.1f}%"
+                    f"Pha: SERVICE | SLAM{reason_suffix} IoU: {ms.iou * 100:.1f}% | "
+                    f"Quét: {ms.coverage_pct:.1f}%"
                 )
             else:
                 slam_text = "Pha: SERVICE"

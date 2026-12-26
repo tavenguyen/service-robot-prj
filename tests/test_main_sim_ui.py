@@ -648,3 +648,53 @@ def test_speed_resets_to_1x_on_slam_finish(qapp: QApplication) -> None:
         assert window.lbl_status_speed.text() == "Speed: 1x"
     finally:
         window.close()
+
+
+def test_post_slam_hint_shows_and_quick_enables_scenario(qapp: QApplication) -> None:
+    from core.task_scheduler import SimPhase
+
+    window = _make_window()
+    try:
+        window.show()
+        panel = window.control_panel
+        assert panel.post_slam_hint.isVisible() is False
+
+        # Start SLAM then skip -> banner stays hidden
+        window.scheduler.start_slam_mapping()
+        window._sync_ui()
+        panel.btn_skip_slam.click()
+        assert window.scheduler.phase == SimPhase.SERVICE
+        assert panel.post_slam_hint.isVisible() is False
+
+        # Start SLAM again and transition MAPPING -> SERVICE inside step_once()
+        panel.btn_start_slam.click()
+        assert window.scheduler.phase == SimPhase.MAPPING
+        assert panel.post_slam_hint.isVisible() is False
+        assert window.scheduler.slam_mapper is not None
+        # Keep the test fast: avoid exporting an unscanned all-unknown SLAM grid
+        # (which leaves zero valid spawn cells for roaming people).
+        window.scheduler.slam_mapper.export_global_grid = (  # type: ignore[method-assign]
+            lambda **_kw: window.scheduler._ground_truth_grid
+        )
+
+        orig_step = window.scheduler.step
+
+        def _fake_step(*args, **kwargs):
+            res = orig_step(*args, **kwargs)
+            window.scheduler.finish_slam_mapping()
+            return res
+
+        window.scheduler.step = _fake_step  # type: ignore[method-assign]
+        window.step_once()
+
+        assert window.scheduler.phase == SimPhase.SERVICE
+        assert panel.post_slam_hint.isVisible() is True
+
+        # Clicking quick-enable enables auto scenario controls, spawns 4 roaming people, hides banner
+        panel.btn_enable_auto_scenario.click()
+        assert window.scheduler.auto_customer_flow is True
+        assert window.scheduler.auto_random_order is True
+        assert len(window.scheduler.roaming_people) == 4
+        assert panel.post_slam_hint.isVisible() is False
+    finally:
+        window.close()
