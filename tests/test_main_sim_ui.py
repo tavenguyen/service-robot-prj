@@ -518,3 +518,42 @@ def test_local_map_dialog_open_toggle_and_update(qapp: QApplication) -> None:
         assert dlg.isVisible() is False
     finally:
         window.close()
+
+
+def test_slam_phase_locks_controls_and_dual_map_updates(qapp: QApplication) -> None:
+    from core.task_scheduler import SimPhase
+
+    window = _make_window()
+    try:
+        panel = window.control_panel
+        assert not window.slam_map_widget.isHidden()
+        assert window.action_toggle_slam_map.isChecked() is True
+        assert window.scheduler.phase == SimPhase.SERVICE
+        assert panel.btn_skip_slam.isEnabled() is False
+
+        window.scheduler.start_slam_mapping()
+        window._sync_ui()
+
+        assert window.scheduler.phase == SimPhase.MAPPING
+        assert panel.chk_auto_customer_flow.isEnabled() is False
+        assert panel.chk_auto_random_order.isEnabled() is False
+        assert panel.slider_roaming_people.isEnabled() is False
+        assert panel.slider_order_interval.isEnabled() is False
+        assert panel.btn_skip_slam.isEnabled() is True
+
+        for _ in range(5):
+            window.step_once()
+        window.slam_map_widget.refresh()
+        assert "Đang quét:" in window.slam_map_widget.header_text
+        slam_pix = window.slam_map_widget.grab()
+        assert not slam_pix.isNull()
+
+        panel.btn_skip_slam.click()
+        assert window.scheduler.phase == SimPhase.SERVICE
+        assert panel.btn_skip_slam.isEnabled() is False
+        assert panel.chk_auto_customer_flow.isEnabled() is True
+        assert panel.chk_auto_random_order.isEnabled() is True
+        assert panel.slider_roaming_people.isEnabled() is True
+        assert panel.slider_order_interval.isEnabled() is True
+    finally:
+        window.close()

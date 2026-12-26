@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
+from enum import Enum
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,7 @@ from core.map_io import compute_parking_slots
 from core.menu_io import load_menu
 from core.models import (
     DWA_CLEARANCE_MIN,
+    INFLATION_RADIUS,
     PARKING_SLOT_SPACING,
     ROBOT_TRAY_CAPACITY,
     SAFETY_BRAKE_DISTANCE,
@@ -52,6 +54,14 @@ from core.models import (
 from core.occupancy_grid import GlobalOccupancyGrid
 from core.omni_robot import ManualKeyInput, OmniRobot, world_to_body_velocity
 from core.people_sim import StaticObstacleIndex, spawn_roaming_people, step_all_people
+from core.slam_mapper import SlamMapper, SlamMetrics
+
+
+class SimPhase(str, Enum):
+    """Top-level simulation phase."""
+
+    MAPPING = "MAPPING"
+    SERVICE = "SERVICE"
 
 WAYPOINT_ARRIVAL_RADIUS: float = 0.25
 PARKING_ARRIVAL_RADIUS: float = 0.20
@@ -118,6 +128,18 @@ class TaskScheduler:
         self.global_grid: GlobalOccupancyGrid = (
             global_grid if global_grid is not None else GlobalOccupancyGrid(rmap)
         )
+        self._ground_truth_grid: GlobalOccupancyGrid = self.global_grid
+        self.phase: SimPhase = SimPhase.SERVICE
+        self.slam_mapper: SlamMapper | None = None
+        self.slam_robot_id: str | None = None
+        self.slam_elapsed_sec: float = 0.0
+        self.slam_goal: Point2D | None = None
+        self.last_slam_metrics: SlamMetrics | None = None
+        self._slam_replan_timer: float = 0.0
+        self._slam_stuck_anchor: tuple[float, float] | None = None
+        self._slam_stuck_timer: float = 0.0
+        self._slam_backoff_timer: float = 0.0
+        self._slam_backoff_dir: tuple[float, float] = (0.0, 0.0)
         self.lidar: Lidar2D = lidar if lidar is not None else Lidar2D(rmap, rng=self.rng)
         self.dwa_planner: OmniDWAPlanner = (
             dwa_planner
@@ -881,6 +903,8 @@ class TaskScheduler:
         spawn_customer_if_empty: bool = True,
     ) -> list[DishOrder]:
         """Create DishOrders in PENDING_PICKUP for table_id, or defer until customers are seated."""
+        if self.phase == SimPhase.MAPPING:
+            return []
         if table_id not in self._tables_by_id:
             raise ValueError(f"Unknown table_id: {table_id!r}")
         if not menu_items:
@@ -994,8 +1018,210 @@ class TaskScheduler:
         """Resume simulation stepping."""
         self.is_paused = False
 
+    def start_slam_mapping(self, *, use_scan_matching: bool = False) -> None:
+        """Enter Phase 1 (MAPPING) using the first robot to explore the map via SLAM."""
+        if not self.robots:
+            return
+        explorer = self.robots[0]
+        self.slam_robot_id = explorer.id
+        if explorer.assigned_parking_slot is not None:
+            explorer.x = explorer.assigned_parking_slot.x
+            explorer.y = explorer.assigned_parking_slot.y
+        explorer.vx = 0.0
+        explorer.vy = 0.0
+        explorer.omega = 0.0
+        explorer.global_path.clear()
+        explorer.dwa_trajectories.clear()
+        explorer.reset_stuck_state()
+
+        self.slam_mapper = SlamMapper(
+            self.rmap,
+            resolution=self.rmap.resolution,
+            use_scan_matching=use_scan_matching,
+        )
+        self.phase = SimPhase.MAPPING
+        self.slam_elapsed_sec = 0.0
+        self.slam_goal = None
+        self.last_slam_metrics = None
+        self._slam_replan_timer = 0.0
+        self._slam_stuck_anchor = None
+        self._slam_stuck_timer = 0.0
+        self._slam_backoff_timer = 0.0
+        self._slam_backoff_dir = (0.0, 0.0)
+
+    def skip_slam_mapping(self) -> None:
+        """Abort Phase 1 (MAPPING) immediately and restore the ground-truth map for SERVICE."""
+        explorer = self.get_robot(self.slam_robot_id) if self.slam_robot_id is not None else None
+        if explorer is not None:
+            explorer.state = RobotState.IDLE_IN_PARKING
+            explorer.global_path.clear()
+            explorer.dwa_trajectories.clear()
+            explorer.vx = 0.0
+            explorer.vy = 0.0
+            explorer.omega = 0.0
+            explorer.reset_stuck_state()
+
+        self.slam_mapper = None
+        self.slam_goal = None
+        self.last_slam_metrics = None
+        self._slam_replan_timer = 0.0
+        self._slam_stuck_anchor = None
+        self._slam_stuck_timer = 0.0
+        self._slam_backoff_timer = 0.0
+        self._slam_backoff_dir = (0.0, 0.0)
+        self.global_grid = self._ground_truth_grid
+        self.phase = SimPhase.SERVICE
+
+    def finish_slam_mapping(self) -> SlamMetrics | None:
+        """Finalize Phase 1 (MAPPING), evaluate map quality, and switch to SERVICE."""
+        if self.slam_mapper is None:
+            self.phase = SimPhase.SERVICE
+            return None
+
+        metrics = self.slam_mapper.compute_map_quality(
+            self._ground_truth_grid,
+            elapsed_sec=self.slam_elapsed_sec,
+        )
+        self.last_slam_metrics = metrics
+        self.global_grid = self.slam_mapper.export_global_grid(
+            inflation_radius=INFLATION_RADIUS
+        )
+        self.slam_goal = None
+        self._slam_replan_timer = 0.0
+        self._slam_stuck_anchor = None
+        self._slam_stuck_timer = 0.0
+        self._slam_backoff_timer = 0.0
+        self._slam_backoff_dir = (0.0, 0.0)
+
+        explorer = self.get_robot(self.slam_robot_id) if self.slam_robot_id is not None else None
+        if explorer is not None:
+            explorer.state = RobotState.IDLE_IN_PARKING
+            explorer.global_path.clear()
+            explorer.dwa_trajectories.clear()
+            explorer.vx = 0.0
+            explorer.vy = 0.0
+            explorer.omega = 0.0
+            explorer.reset_stuck_state()
+
+        self.phase = SimPhase.SERVICE
+        return metrics
+
+    def _step_slam_mapping(self, dt: float) -> None:
+        """Advance one simulation step in Phase 1 (SLAM frontier exploration)."""
+        self.sim_time += dt
+        self.slam_elapsed_sec += dt
+
+        explorer = self.get_robot(self.slam_robot_id) if self.slam_robot_id is not None else None
+        if explorer is None or self.slam_mapper is None:
+            self.finish_slam_mapping()
+            return
+
+        other_robots = [r for r in self.robots if r.id != explorer.id]
+        explorer.update_perception(
+            self.lidar,
+            people=(),
+            other_robots=other_robots,
+            add_noise=self.lidar_noise,
+        )
+        if explorer.last_scan is not None:
+            self.slam_mapper.update(explorer.x, explorer.y, explorer.theta, explorer.last_scan)
+
+        if self._slam_backoff_timer > 0.0:
+            self._slam_backoff_timer = max(0.0, self._slam_backoff_timer - dt)
+            vx_w = 0.35 * self._slam_backoff_dir[0]
+            vy_w = 0.35 * self._slam_backoff_dir[1]
+            vx_cmd, vy_cmd = world_to_body_velocity(vx_w, vy_w, explorer.theta)
+            explorer.dwa_trajectories = []
+            explorer.step_kinematics(vx_cmd, vy_cmd, 0.0, dt, dynamic_obstacles=other_robots)
+            if self._slam_backoff_timer <= 0.0:
+                self.slam_goal = None
+                explorer.global_path.clear()
+                self._slam_stuck_anchor = None
+                self._slam_stuck_timer = 0.0
+            return
+
+        if self.slam_goal is not None:
+            if self._slam_stuck_anchor is None:
+                self._slam_stuck_anchor = (explorer.x, explorer.y)
+                self._slam_stuck_timer = 0.0
+            else:
+                moved = math.hypot(
+                    explorer.x - self._slam_stuck_anchor[0],
+                    explorer.y - self._slam_stuck_anchor[1],
+                )
+                if moved >= 0.12:
+                    self._slam_stuck_anchor = (explorer.x, explorer.y)
+                    self._slam_stuck_timer = 0.0
+                else:
+                    self._slam_stuck_timer += dt
+                    if self._slam_stuck_timer >= 1.8:
+                        self.slam_mapper.mark_unreachable(self.slam_goal)
+                        scan = explorer.last_scan
+                        if scan is not None and scan.ranges.size > 0:
+                            min_range = float(np.min(scan.ranges))
+                            if min_range <= 0.40:
+                                best_idx = int(np.argmax(scan.ranges))
+                                best_ang = float(scan.world_angles[best_idx])
+                                self._slam_backoff_dir = (
+                                    math.cos(best_ang),
+                                    math.sin(best_ang),
+                                )
+                                self._slam_backoff_timer = 0.45
+                        self.slam_goal = None
+                        explorer.global_path.clear()
+                        self._slam_stuck_anchor = None
+                        self._slam_stuck_timer = 0.0
+
+        self._slam_replan_timer += dt
+        need_replan = (
+            self.slam_goal is None
+            or not explorer.global_path
+            or explorer.position.distance_to(self.slam_goal) <= 0.45
+            or self._slam_replan_timer >= 1.5
+        )
+        if need_replan and self._slam_backoff_timer <= 0.0:
+            self._slam_replan_timer = 0.0
+            goal, plan_res, _ = self.slam_mapper.plan_goal_and_path(explorer.x, explorer.y)
+            if goal is None or plan_res is None or self.slam_elapsed_sec >= 180.0:
+                self.finish_slam_mapping()
+                return
+            if self.slam_goal is None or self.slam_goal.distance_to(goal) > 0.20:
+                self._slam_stuck_anchor = (explorer.x, explorer.y)
+                self._slam_stuck_timer = 0.0
+            self.slam_goal = goal
+            self._apply_plan_result(explorer, plan_res)
+
+        if explorer.global_path and self._slam_backoff_timer <= 0.0:
+            dwa = self.dwa_planner.compute_velocity(
+                explorer,
+                explorer.global_path,
+                explorer.last_scan,
+                people=(),
+                other_robots=other_robots,
+                store_trajectories=True,
+            )
+            vx_cmd, vy_cmd, omega_cmd = dwa.vx_body, dwa.vy_body, dwa.omega
+        else:
+            explorer.dwa_trajectories = []
+            vx_cmd, vy_cmd, omega_cmd = 0.0, 0.0, 0.0
+
+        explorer.step_kinematics(vx_cmd, vy_cmd, omega_cmd, dt, dynamic_obstacles=other_robots)
+
     def reset(self) -> None:
         """Reset orders, people, timers, and return all robots to parking slots."""
+        self.phase = SimPhase.SERVICE
+        self.slam_mapper = None
+        self.slam_robot_id = None
+        self.slam_elapsed_sec = 0.0
+        self.slam_goal = None
+        self.last_slam_metrics = None
+        self._slam_replan_timer = 0.0
+        self._slam_stuck_anchor = None
+        self._slam_stuck_timer = 0.0
+        self._slam_backoff_timer = 0.0
+        self._slam_backoff_dir = (0.0, 0.0)
+        self.global_grid = self._ground_truth_grid
+
         self.orders.clear()
         self.delivered_count = 0
         self._orders_by_id.clear()
@@ -1650,6 +1876,10 @@ class TaskScheduler:
         """Advance the entire simulation by dt seconds."""
         _require_non_negative_finite(dt, "dt")
         if self.is_paused or dt == 0.0:
+            return
+
+        if self.phase == SimPhase.MAPPING:
+            self._step_slam_mapping(dt)
             return
 
         self.sim_time += dt

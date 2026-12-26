@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QScrollArea,
+    QSplitter,
     QWidget,
 )
 
@@ -29,12 +30,13 @@ from core.map_io import MapFormatError, create_default_map, load_map
 from core.menu_io import MenuFormatError, load_menu
 from core.models import SIM_DT, MenuItem, PlannerType, RestaurantMap
 from core.omni_robot import ManualKeyInput, OmniRobot
-from core.task_scheduler import TaskScheduler
+from core.task_scheduler import SimPhase, TaskScheduler
 from ui.control_panel import ControlPanel
 from ui.fleet_optimizer_dialog import FleetOptimizerDialog
 from ui.local_map_widget import LocalMapDialog
 from ui.order_dialog import OrderDialog
 from ui.sim_canvas import DebugLayerConfig, SimCanvas
+from ui.slam_map_widget import SlamGlobalMapWidget
 
 DEFAULT_MAP_PATH = Path("config/maps/default_map.json")
 DEFAULT_MENU_PATH = Path("config/menu.json")
@@ -65,7 +67,7 @@ class MainSimWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self.setWindowTitle("Restaurant Robot Simulator")
-        self.resize(1460, 860)
+        self.resize(1600, 860)
 
         rmap, map_name = self._load_initial_map(initial_map_path)
         menu_items = self._load_initial_menu(menu_path)
@@ -85,8 +87,13 @@ class MainSimWindow(QMainWindow):
         self._active_robot_id: str | None = (
             self.scheduler.robots[0].id if self.scheduler.robots else None
         )
+        if auto_start:
+            self.scheduler.start_slam_mapping()
+            if self.scheduler.slam_robot_id is not None:
+                self._active_robot_id = self.scheduler.slam_robot_id
 
         self.canvas = SimCanvas(self.scheduler, self)
+        self.slam_map_widget = SlamGlobalMapWidget(self.scheduler, self)
         self.control_panel = ControlPanel(self)
         self._local_map_dialog: LocalMapDialog | None = None
 
@@ -164,6 +171,11 @@ class MainSimWindow(QMainWindow):
         self.action_local_map = QAction("Local Map View", self)
         self.action_local_map.triggered.connect(self.open_local_map_dialog)
 
+        self.action_toggle_slam_map = QAction("Hiện Bản đồ Toàn cục SLAM", self)
+        self.action_toggle_slam_map.setCheckable(True)
+        self.action_toggle_slam_map.setChecked(True)
+        self.action_toggle_slam_map.toggled.connect(self.slam_map_widget.setVisible)
+
         self.action_find_optimal_robots = QAction("Tìm số robot tối ưu (R*)...", self)
         self.action_find_optimal_robots.triggered.connect(self.open_fleet_optimizer_dialog)
 
@@ -181,6 +193,7 @@ class MainSimWindow(QMainWindow):
         view_menu.addAction(self.action_reset_zoom)
         view_menu.addSeparator()
         view_menu.addAction(self.action_local_map)
+        view_menu.addAction(self.action_toggle_slam_map)
 
         tools_menu = menu_bar.addMenu("Tools")
         tools_menu.addAction(self.action_find_optimal_robots)
@@ -198,7 +211,14 @@ class MainSimWindow(QMainWindow):
         self.scroll_area.setWidgetResizable(False)
         self.scroll_area.setAlignment(Qt.AlignCenter)
 
-        layout.addWidget(self.scroll_area, stretch=7)
+        self.map_splitter = QSplitter(Qt.Horizontal, central)
+        self.map_splitter.addWidget(self.scroll_area)
+        self.map_splitter.addWidget(self.slam_map_widget)
+        self.map_splitter.setStretchFactor(0, 55)
+        self.map_splitter.setStretchFactor(1, 45)
+        self.map_splitter.setSizes([660, 540])
+
+        layout.addWidget(self.map_splitter, stretch=7)
         layout.addWidget(self.control_panel, stretch=3)
 
     def _init_status_bar(self) -> None:
@@ -246,6 +266,8 @@ class MainSimWindow(QMainWindow):
         self.control_panel.start_requested.connect(self._on_start_requested)
         self.control_panel.pause_requested.connect(self._on_pause_requested)
         self.control_panel.reset_requested.connect(self._on_reset_requested)
+        self.control_panel.start_slam_requested.connect(self._on_start_slam_requested)
+        self.control_panel.skip_slam_requested.connect(self._on_skip_slam_requested)
 
     # ------------------------------------------------------------------
     # State & UI synchronization
@@ -263,6 +285,8 @@ class MainSimWindow(QMainWindow):
         )
         self.canvas.set_active_robot_id(self._active_robot_id)
         self.canvas.update()
+        if self.slam_map_widget.isVisible():
+            self.slam_map_widget.refresh()
         if self._local_map_dialog is not None and self._local_map_dialog.isVisible():
             self._local_map_dialog.update_view(self._active_robot())
         self._update_status_bar()
@@ -383,6 +407,8 @@ class MainSimWindow(QMainWindow):
 
     def open_order_dialog(self, table_id: int) -> None:
         """Open OrderDialog for table_id and enqueue selected dishes on accept."""
+        if self.scheduler.phase == SimPhase.MAPPING:
+            return
         existing = [
             order for order in self.scheduler.orders if order.table_id == table_id
         ]
@@ -423,7 +449,12 @@ class MainSimWindow(QMainWindow):
         self._active_robot_id = (
             self.scheduler.robots[0].id if self.scheduler.robots else None
         )
+        if self._interactive_prompts:
+            self.scheduler.start_slam_mapping()
+            if self.scheduler.slam_robot_id is not None:
+                self._active_robot_id = self.scheduler.slam_robot_id
         self.canvas.set_scheduler(self.scheduler)
+        self.slam_map_widget.set_scheduler(self.scheduler)
         self.fit_map_to_view()
         self._refresh_fleet_profile(prompt_if_missing=self._interactive_prompts)
         self._sync_ui()
@@ -580,6 +611,20 @@ class MainSimWindow(QMainWindow):
     def _on_reset_requested(self) -> None:
         self.scheduler.reset()
         self._pressed_keys.clear()
+        self._sync_ui()
+
+    def _on_start_slam_requested(self) -> None:
+        self.scheduler.start_slam_mapping()
+        if self.scheduler.slam_robot_id is not None:
+            self._active_robot_id = self.scheduler.slam_robot_id
+        if not self.scheduler.is_paused:
+            self._sim_running = True
+            if not self.sim_timer.isActive():
+                self.sim_timer.start(SIM_TIMER_INTERVAL_MS)
+        self._sync_ui()
+
+    def _on_skip_slam_requested(self) -> None:
+        self.scheduler.skip_slam_mapping()
         self._sync_ui()
 
 

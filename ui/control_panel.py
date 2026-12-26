@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
 
 from core.fleet_optimizer import FleetProfile
 from core.models import ROBOT_TRAY_CAPACITY, PlannerType
-from core.task_scheduler import TaskScheduler
+from core.task_scheduler import SimPhase, TaskScheduler
 
 
 class ControlPanel(QWidget):
@@ -45,12 +45,15 @@ class ControlPanel(QWidget):
     start_requested = pyqtSignal()
     pause_requested = pyqtSignal()
     reset_requested = pyqtSignal()
+    start_slam_requested = pyqtSignal()
+    skip_slam_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._syncing: bool = False
         self._last_orders_snapshot: list[tuple[int, str, str, str]] | None = None
         self._last_served_counts: tuple[int, int] | None = None
+        self._last_slam_status_text: str | None = None
         self._init_ui()
         self._connect_signals()
 
@@ -210,6 +213,15 @@ class ControlPanel(QWidget):
         sim_btn_row.addWidget(self.btn_reset)
         layout.addLayout(sim_btn_row)
 
+        slam_btn_row = QHBoxLayout()
+        self.btn_start_slam = QPushButton("Quét lại SLAM", group)
+        self.btn_skip_slam = QPushButton("Bỏ qua SLAM", group)
+        slam_btn_row.addWidget(self.btn_start_slam)
+        slam_btn_row.addWidget(self.btn_skip_slam)
+        self.lbl_slam_status = QLabel("Pha: SERVICE", group)
+        layout.addLayout(slam_btn_row)
+        layout.addWidget(self.lbl_slam_status)
+
         self.lbl_sim_time = QLabel("Sim Time: 0.0s | Running", group)
         self.lbl_served_dishes = QLabel("Đã phục vụ: 0 / 0 món", group)
         self.lbl_served_dishes.setStyleSheet("QLabel { font-weight: bold; color: #2E7D32; }")
@@ -246,6 +258,8 @@ class ControlPanel(QWidget):
         self.btn_start.clicked.connect(self._on_start_clicked)
         self.btn_pause.clicked.connect(self._on_pause_clicked)
         self.btn_reset.clicked.connect(self._on_reset_clicked)
+        self.btn_start_slam.clicked.connect(self._on_start_slam_clicked)
+        self.btn_skip_slam.clicked.connect(self._on_skip_slam_clicked)
 
     def _on_add_robot_clicked(self) -> None:
         if not self._syncing:
@@ -348,6 +362,14 @@ class ControlPanel(QWidget):
     def _on_reset_clicked(self) -> None:
         if not self._syncing:
             self.reset_requested.emit()
+
+    def _on_start_slam_clicked(self) -> None:
+        if not self._syncing:
+            self.start_slam_requested.emit()
+
+    def _on_skip_slam_clicked(self) -> None:
+        if not self._syncing:
+            self.skip_slam_requested.emit()
 
     def debug_layer_dict(self) -> dict[str, bool]:
         """Return a mapping of debug layer keys to their current visibility flags."""
@@ -475,6 +497,29 @@ class ControlPanel(QWidget):
                 self.lbl_served_dishes.setText(
                     f"Đã phục vụ: {served_counts[0]} / {served_counts[1]} món"
                 )
+
+            is_mapping = scheduler.phase == SimPhase.MAPPING
+            self.btn_skip_slam.setEnabled(is_mapping)
+            self.chk_auto_customer_flow.setEnabled(not is_mapping)
+            self.chk_auto_random_order.setEnabled(not is_mapping)
+            self.slider_order_interval.setEnabled(not is_mapping)
+            self.slider_roaming_people.setEnabled(not is_mapping)
+
+            if is_mapping and scheduler.slam_mapper is not None:
+                m = scheduler.slam_mapper
+                slam_text = (
+                    f"Pha: MAPPING | Quét: {m.coverage_pct:.1f}% | Frontier: {m.frontier_count}"
+                )
+            elif scheduler.last_slam_metrics is not None:
+                ms = scheduler.last_slam_metrics
+                slam_text = (
+                    f"Pha: SERVICE | SLAM IoU: {ms.iou * 100:.1f}% | Quét: {ms.coverage_pct:.1f}%"
+                )
+            else:
+                slam_text = "Pha: SERVICE"
+            if slam_text != self._last_slam_status_text:
+                self._last_slam_status_text = slam_text
+                self.lbl_slam_status.setText(slam_text)
 
             return resolved_id
         finally:

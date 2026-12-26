@@ -33,9 +33,10 @@ from core.models import (
     RestaurantMap,
     Table,
 )
-from core.occupancy_grid import CELL_OCCUPIED
+from core.occupancy_grid import CELL_FREE, CELL_OCCUPIED
 from core.omni_robot import OmniRobot
-from core.task_scheduler import TaskScheduler
+from core.slam_mapper import CELL_UNKNOWN
+from core.task_scheduler import SimPhase, TaskScheduler
 from ui.coord_transform import CoordinateTransform
 
 
@@ -49,6 +50,29 @@ class DebugLayerConfig:
     lidar: bool = False
     dwa_trajectories: bool = False
     body_frame: bool = True
+
+
+def _slam_grid_to_argb_image(state_grid: np.ndarray) -> QImage | None:
+    """Convert a 2D uint8 SLAM state grid (0=FREE, 1=OCC, 2=UNKNOWN) to a flipped ARGB32 QImage."""
+    if state_grid.ndim != 2 or state_grid.size == 0:
+        return None
+    rows, cols = state_grid.shape
+    flipped = np.ascontiguousarray(state_grid[::-1, :])
+    argb = np.zeros((rows, cols), dtype=np.uint32)
+    # CELL_UNKNOWN: cool slate #CFD8DC, alpha 230
+    argb[flipped == CELL_UNKNOWN] = np.uint32((230 << 24) | (0xCF << 16) | (0xD8 << 8) | 0xDC)
+    # CELL_FREE: clean white #FFFFFF, alpha 255
+    argb[flipped == CELL_FREE] = np.uint32((255 << 24) | (0xFF << 16) | (0xFF << 8) | 0xFF)
+    # CELL_OCCUPIED: dark slate #263238, alpha 255
+    argb[flipped == CELL_OCCUPIED] = np.uint32((255 << 24) | (0x26 << 16) | (0x32 << 8) | 0x38)
+    img = QImage(
+        argb.data,
+        cols,
+        rows,
+        cols * 4,
+        QImage.Format_ARGB32,
+    )
+    return img.copy()
 
 
 def _grid_to_argb_image(grid: np.ndarray, argb_occupied: int) -> QImage | None:
@@ -170,6 +194,8 @@ class SimCanvas(QWidget):
 
         # Static/overlay pens & brushes
         self._local_grid_pen = QPen(QColor("#1E88E5"), 1.5, Qt.DashLine)
+        self._frontier_pen = QPen(QColor("#004D40"), 1.0)
+        self._frontier_brush = QBrush(QColor("#00BFA5"))
 
         # Table & chair pens/brushes
         self._chair_pen = QPen(QColor("#5D4037"), 1.2)
@@ -465,6 +491,7 @@ class SimCanvas(QWidget):
         rmap = self._scheduler.rmap if self._scheduler is not None else None
         map_w = rmap.width if rmap is not None else DEFAULT_MAP_WIDTH
         map_h = rmap.height if rmap is not None else DEFAULT_MAP_HEIGHT
+        floor_rect = self._transform.world_rect_to_screen(0.0, 0.0, map_w, map_h)
 
         cache_key = (
             self.width(),
@@ -478,7 +505,6 @@ class SimCanvas(QWidget):
             cache_painter = QPainter(pixmap)
             cache_painter.setRenderHint(QPainter.Antialiasing, True)
             cache_painter.fillRect(self.rect(), QColor("#ECEFF1"))
-            floor_rect = self._transform.world_rect_to_screen(0.0, 0.0, map_w, map_h)
             cache_painter.fillRect(floor_rect, QColor("#FAFAFA"))
             self._draw_grid_and_axes(cache_painter, floor_rect, map_w, map_h)
             if self._scheduler is not None and rmap is not None:
@@ -517,8 +543,20 @@ class SimCanvas(QWidget):
             painter.setRenderHint(QPainter.Antialiasing, True)
             self._draw_planned_paths(painter)
 
-        # 7. LiDAR 360° layer - AA OFF
-        if self._debug.lidar and active_robot is not None:
+        # 7. LiDAR 360° layer - AA OFF (always show explorer LiDAR during MAPPING)
+        if self._scheduler.phase == SimPhase.MAPPING:
+            explorer = (
+                self._scheduler.get_robot(self._scheduler.slam_robot_id)
+                if self._scheduler.slam_robot_id is not None
+                else None
+            )
+            if explorer is not None:
+                painter.setRenderHint(QPainter.Antialiasing, False)
+                self._draw_lidar(painter, explorer)
+            elif self._debug.lidar and active_robot is not None:
+                painter.setRenderHint(QPainter.Antialiasing, False)
+                self._draw_lidar(painter, active_robot)
+        elif self._debug.lidar and active_robot is not None:
             painter.setRenderHint(QPainter.Antialiasing, False)
             self._draw_lidar(painter, active_robot)
 
