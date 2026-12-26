@@ -41,6 +41,7 @@ from ui.slam_map_widget import SlamGlobalMapWidget
 DEFAULT_MAP_PATH = Path("config/maps/default_map.json")
 DEFAULT_MENU_PATH = Path("config/menu.json")
 SIM_TIMER_INTERVAL_MS = 50
+MAX_STEP_BUDGET_MS: float = 32.0
 
 _MANUAL_KEYS: frozenset[int] = frozenset(
     {
@@ -81,6 +82,9 @@ class MainSimWindow(QMainWindow):
         self._pressed_keys: set[int] = set()
         self._app_filter_installed: bool = False
         self._initial_fit_done: bool = False
+        self._speed_multiplier: float = 1.0
+        self._last_steps_executed: int = 1
+        self._speed_throttled: bool = False
 
         self.scheduler = TaskScheduler(rmap, menu_items)
         self._init_default_robots()
@@ -225,12 +229,14 @@ class MainSimWindow(QMainWindow):
         self.lbl_status_map = QLabel(self)
         self.lbl_status_cursor = QLabel(self)
         self.lbl_status_run = QLabel(self)
+        self.lbl_status_speed = QLabel(self)
         self.lbl_status_manual = QLabel(self)
 
         bar = self.statusBar()
         bar.addWidget(self.lbl_status_map)
         bar.addWidget(self.lbl_status_cursor)
         bar.addWidget(self.lbl_status_run)
+        bar.addWidget(self.lbl_status_speed)
         bar.addPermanentWidget(self.lbl_status_manual)
 
     def _connect_signals(self) -> None:
@@ -268,6 +274,9 @@ class MainSimWindow(QMainWindow):
         self.control_panel.reset_requested.connect(self._on_reset_requested)
         self.control_panel.start_slam_requested.connect(self._on_start_slam_requested)
         self.control_panel.skip_slam_requested.connect(self._on_skip_slam_requested)
+        self.control_panel.speed_multiplier_changed.connect(
+            self._on_speed_multiplier_changed
+        )
 
     # ------------------------------------------------------------------
     # State & UI synchronization
@@ -297,6 +306,12 @@ class MainSimWindow(QMainWindow):
         self.lbl_status_map.setText(f"Map: {self._map_name}")
         self.lbl_status_cursor.setText(f"Cursor: ({wx:.2f}, {wy:.2f}) m")
         self.lbl_status_run.setText(f"Status: {state_text}")
+        mult_str = f"{self._speed_multiplier:g}x"
+        self.lbl_status_speed.setText(
+            f"Speed: {mult_str} (throttled)"
+            if self._speed_throttled
+            else f"Speed: {mult_str}"
+        )
 
         active_robot = self._active_robot()
         if active_robot is not None and active_robot.is_manual:
@@ -311,11 +326,13 @@ class MainSimWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def step_once(self) -> None:
-        """Advance the simulation by one fixed step (SIM_DT) and refresh UI."""
+        """Advance the simulation according to the active speed multiplier and refresh UI."""
         t0 = time.perf_counter()
         manual_inputs: dict[str, ManualKeyInput] | None = None
         active_robot = self._active_robot()
-        if active_robot is not None and active_robot.is_manual:
+        is_manual = active_robot is not None and active_robot.is_manual
+        if is_manual:
+            assert active_robot is not None
             manual_inputs = {
                 active_robot.id: ManualKeyInput(
                     w=Qt.Key_W in self._pressed_keys,
@@ -327,15 +344,52 @@ class MainSimWindow(QMainWindow):
                 )
             }
 
-        self.scheduler.step(
-            SIM_DT,
-            manual_inputs=manual_inputs,
-            debug_robot_id=self._active_robot_id or "",
+        target_steps = (
+            1
+            if (self._speed_multiplier <= 1.0 or is_manual)
+            else max(1, int(round(self._speed_multiplier)))
         )
+        steps_done = 0
+        throttled = False
+        for idx in range(target_steps):
+            if idx > 0:
+                if (
+                    self.scheduler.is_paused
+                    or QApplication.activeModalWidget() is not None
+                ):
+                    break
+                if (time.perf_counter() - t0) * 1000.0 >= MAX_STEP_BUDGET_MS:
+                    throttled = True
+                    break
+
+            prev_phase = self.scheduler.phase
+            is_last_step = idx == target_steps - 1
+            self.scheduler.step(
+                SIM_DT,
+                manual_inputs=manual_inputs,
+                debug_robot_id=(self._active_robot_id or "") if is_last_step else "",
+            )
+            steps_done += 1
+
+            if (
+                prev_phase == SimPhase.MAPPING
+                and self.scheduler.phase == SimPhase.SERVICE
+            ):
+                self._speed_multiplier = 1.0
+                self.control_panel.set_speed_multiplier(1.0)
+                break
+
+        self._last_steps_executed = steps_done
+        self._speed_throttled = throttled
         self._sync_ui()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if self._sim_running and not self.scheduler.is_paused:
-            self.sim_timer.start(max(1, int(SIM_TIMER_INTERVAL_MS - elapsed_ms)))
+            base_interval = (
+                int(round(SIM_TIMER_INTERVAL_MS / self._speed_multiplier))
+                if self._speed_multiplier < 1.0
+                else SIM_TIMER_INTERVAL_MS
+            )
+            self.sim_timer.start(max(1, int(base_interval - elapsed_ms)))
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         """Capture W/S/A/D/Q/E keys globally when active robot is in Manual mode."""
@@ -608,9 +662,17 @@ class MainSimWindow(QMainWindow):
         self.sim_timer.stop()
         self._sync_ui()
 
+    def _on_speed_multiplier_changed(self, multiplier: float) -> None:
+        self._speed_multiplier = max(0.5, min(8.0, float(multiplier)))
+        self._speed_throttled = False
+        self._update_status_bar()
+
     def _on_reset_requested(self) -> None:
         self.scheduler.reset()
         self._pressed_keys.clear()
+        self._speed_multiplier = 1.0
+        self._speed_throttled = False
+        self.control_panel.set_speed_multiplier(1.0)
         self._sync_ui()
 
     def _on_start_slam_requested(self) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -25,6 +27,8 @@ from core.fleet_optimizer import FleetProfile
 from core.models import ROBOT_TRAY_CAPACITY, PlannerType
 from core.task_scheduler import SimPhase, TaskScheduler
 
+SPEED_MULTIPLIERS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
+
 
 class ControlPanel(QWidget):
     """Control panel with fleet management, debug layers, order queue, and scenario controls."""
@@ -45,6 +49,7 @@ class ControlPanel(QWidget):
     start_requested = pyqtSignal()
     pause_requested = pyqtSignal()
     reset_requested = pyqtSignal()
+    speed_multiplier_changed = pyqtSignal(float)
     start_slam_requested = pyqtSignal()
     skip_slam_requested = pyqtSignal()
 
@@ -213,6 +218,15 @@ class ControlPanel(QWidget):
         sim_btn_row.addWidget(self.btn_reset)
         layout.addLayout(sim_btn_row)
 
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("Tốc độ:", group))
+        self.combo_speed = QComboBox(group)
+        for mult in SPEED_MULTIPLIERS:
+            self.combo_speed.addItem(f"{mult:g}x", mult)
+        self.combo_speed.setCurrentIndex(1)
+        speed_row.addWidget(self.combo_speed, stretch=1)
+        layout.addLayout(speed_row)
+
         slam_btn_row = QHBoxLayout()
         self.btn_start_slam = QPushButton("Quét lại SLAM", group)
         self.btn_skip_slam = QPushButton("Bỏ qua SLAM", group)
@@ -258,6 +272,7 @@ class ControlPanel(QWidget):
         self.btn_start.clicked.connect(self._on_start_clicked)
         self.btn_pause.clicked.connect(self._on_pause_clicked)
         self.btn_reset.clicked.connect(self._on_reset_clicked)
+        self.combo_speed.currentIndexChanged.connect(self._on_speed_changed)
         self.btn_start_slam.clicked.connect(self._on_start_slam_clicked)
         self.btn_skip_slam.clicked.connect(self._on_skip_slam_clicked)
 
@@ -362,6 +377,28 @@ class ControlPanel(QWidget):
     def _on_reset_clicked(self) -> None:
         if not self._syncing:
             self.reset_requested.emit()
+
+    def _on_speed_changed(self, _index: int) -> None:
+        if self._syncing:
+            return
+        data = self.combo_speed.currentData()
+        if data is not None:
+            self.speed_multiplier_changed.emit(float(data))
+
+    def set_speed_multiplier(self, multiplier: float) -> None:
+        """Select the speed multiplier combo item matching ``multiplier`` without emitting."""
+        prev_syncing = self._syncing
+        self._syncing = True
+        try:
+            for idx in range(self.combo_speed.count()):
+                data = self.combo_speed.itemData(idx)
+                if isinstance(data, (int, float)) and math.isclose(
+                    float(data), multiplier, abs_tol=1e-3
+                ):
+                    self.combo_speed.setCurrentIndex(idx)
+                    break
+        finally:
+            self._syncing = prev_syncing
 
     def _on_start_slam_clicked(self) -> None:
         if not self._syncing:

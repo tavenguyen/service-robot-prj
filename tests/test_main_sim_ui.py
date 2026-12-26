@@ -557,3 +557,94 @@ def test_slam_phase_locks_controls_and_dual_map_updates(qapp: QApplication) -> N
         assert panel.slider_order_interval.isEnabled() is True
     finally:
         window.close()
+
+
+def test_speed_multiplier_substepping_and_manual_cap(qapp: QApplication) -> None:
+    from core.models import SIM_DT
+
+    window = _make_window()
+    try:
+        panel = window.control_panel
+        idx_4x = panel.combo_speed.findData(4.0)
+        assert idx_4x >= 0
+        panel.combo_speed.setCurrentIndex(idx_4x)
+        assert window._speed_multiplier == 4.0
+        assert "4x" in window.lbl_status_speed.text()
+
+        t0 = window.scheduler.sim_time
+        window.step_once()
+        assert math.isclose(
+            window.scheduler.sim_time - t0, 4.0 * SIM_DT, abs_tol=1e-9
+        )
+        assert window._last_steps_executed == 4
+
+        # Manual mode caps substepping to 1x while preserving selected speed.
+        panel.btn_toggle_manual.click()
+        t1 = window.scheduler.sim_time
+        window.step_once()
+        assert math.isclose(window.scheduler.sim_time - t1, SIM_DT, abs_tol=1e-9)
+        assert window._last_steps_executed == 1
+        assert window._speed_multiplier == 4.0
+    finally:
+        window.close()
+
+
+def test_speed_multiplier_budget_throttle(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import main_sim
+    from core.models import SIM_DT
+
+    monkeypatch.setattr(main_sim, "MAX_STEP_BUDGET_MS", 0.0)
+    window = _make_window()
+    try:
+        idx_4x = window.control_panel.combo_speed.findData(4.0)
+        assert idx_4x >= 0
+        window.control_panel.combo_speed.setCurrentIndex(idx_4x)
+
+        t0 = window.scheduler.sim_time
+        window.step_once()
+        assert math.isclose(window.scheduler.sim_time - t0, SIM_DT, abs_tol=1e-9)
+        assert window._last_steps_executed == 1
+        assert window._speed_throttled is True
+        assert "throttled" in window.lbl_status_speed.text()
+    finally:
+        window.close()
+
+
+def test_speed_resets_to_1x_on_slam_finish(qapp: QApplication) -> None:
+    from core.task_scheduler import SimPhase
+
+    window = _make_window()
+    try:
+        window.scheduler.start_slam_mapping()
+        assert window.scheduler.phase == SimPhase.MAPPING
+
+        idx_4x = window.control_panel.combo_speed.findData(4.0)
+        assert idx_4x >= 0
+        window.control_panel.combo_speed.setCurrentIndex(idx_4x)
+        assert window._speed_multiplier == 4.0
+
+        orig_step = window.scheduler.step
+        call_count = 0
+
+        def _fake_step(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            res = orig_step(*args, **kwargs)
+            if call_count == 2:
+                window.scheduler.skip_slam_mapping()
+            return res
+
+        window.scheduler.step = _fake_step  # type: ignore[method-assign]
+        window.step_once()
+
+        assert call_count == 2
+        assert window._last_steps_executed == 2
+        assert window.scheduler.phase == SimPhase.SERVICE
+        assert window._speed_multiplier == 1.0
+        assert window.control_panel.combo_speed.currentData() == 1.0
+        assert window.lbl_status_speed.text() == "Speed: 1x"
+    finally:
+        window.close()
