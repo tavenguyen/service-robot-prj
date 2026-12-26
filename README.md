@@ -14,6 +14,10 @@ Tài liệu đầy đủ: [docs/README.md](docs/README.md)
 | :---: | :---: |
 | ![Trình thiết kế bản đồ map_editor.py](docs/assets/map_editor_validation.png) | ![Hộp thoại tìm số robot tối ưu R*](docs/assets/fleet_optimizer_dialog.png) |
 
+**Pha 1: Quét bản đồ toàn cục SLAM song song với bản đồ thực tế**
+
+![Quét bản đồ toàn cục SLAM song song với bản đồ thực tế](docs/assets/slam_dual_map_vie.png)
+
 ## Cài đặt và chạy
 
 Cần Python 3.10+ và [`uv`](https://docs.astral.sh/uv/). Chưa có `uv` thì cài bằng lệnh sau:
